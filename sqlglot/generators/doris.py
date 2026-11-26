@@ -484,12 +484,11 @@ class DorisGenerator(MySQLGenerator):
                     return None
                 scale = max(-exponent, 0)
                 integers = max(len(digits) + exponent, 0) if number else 0
-                if integers + scale <= 76:
-                    return (
-                        ("-" if isinstance(value, exp.Neg) else "") + format(number, "f"),
-                        integers,
-                        scale,
-                    )
+                return (
+                    ("-" if isinstance(value, exp.Neg) else "") + format(number, "f"),
+                    integers,
+                    scale,
+                )
             return None
 
         def bounds(value: exp.Expr) -> tuple[int, int | None] | None:
