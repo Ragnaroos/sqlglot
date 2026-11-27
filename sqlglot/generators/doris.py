@@ -104,8 +104,23 @@ class DorisGenerator(MySQLGenerator):
             self.unsupported("PostgreSQL explicit array bounds are not supported in Doris")
 
         indexes = self.bracket_offset_expressions(expression)
+        if len(indexes) != 1:
+            self.unsupported("PostgreSQL array subscripts require one index per dimension in Doris")
+            return super().bracket_sql(expression)
         bracket = expression.copy()
-        bracket.set("expressions", [exp.func("GREATEST", index.copy(), 0) for index in indexes])
+        dtype = expression.args.get("index_input_type")
+        index = indexes[0].copy()
+        if index.is_string or isinstance(index, exp.ByteString):
+            index = self._coerce_array_input(index, exp.DataType.build(exp.DType.INT))
+        elif dtype and dtype.is_type(exp.DType.DECIMAL):
+            index = exp.cast(exp.Round(this=index), exp.DType.INT)
+        elif dtype and dtype.is_type(exp.DType.FLOAT, exp.DType.DOUBLE):
+            index = exp.cast(exp.func("ROUND_BANKERS", index), exp.DType.INT)
+        elif dtype is None and index.is_type(
+            exp.DType.UNKNOWN, exp.DType.DECIMAL, exp.DType.FLOAT, exp.DType.DOUBLE
+        ):
+            self.unsupported("Cannot determine the PostgreSQL array index input type")
+        bracket.set("expressions", [exp.func("GREATEST", index, 0)])
         bracket.set("offset", self.dialect.INDEX_OFFSET)
         return super().bracket_sql(bracket)
 

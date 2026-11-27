@@ -8,7 +8,7 @@ class TestDoris(Validator):
     dialect = "doris"
 
     def test_postgres_array_subscripts(self):
-        for index in ("1", "2", "0", "-1", "4", "NULL::INT", "i", "CAST(i AS INT)"):
+        for index in ("1", "2", "0", "-1", "4", "NULL", "NULL::INT", "CAST(i AS INT)"):
             with self.subTest(index=index):
                 source = f"SELECT (ARRAY[1, 2, 3])[{index}] AS v FROM t"
                 tree = parse_one(source, read="postgres")
@@ -25,15 +25,15 @@ class TestDoris(Validator):
             read={"postgres": "SELECT (ARRAY[1, 2, 3])[1]"},
         )
         self.validate_all(
-            "SELECT CAST(a AS ARRAY<INT>)[GREATEST(i, 0)] FROM t",
-            read={"postgres": "SELECT CAST(a AS INT[])[i] FROM t"},
+            "SELECT (CAST(a AS ARRAY<INT>))[GREATEST(CAST(i AS INT) + 0, 0)] FROM t",
+            read={"postgres": "SELECT (CAST(a AS INT[]))[CAST(i AS INT)] FROM t"},
         )
         source = "SELECT (ARRAY[[1, 2], [3, 4]])[1][2] AS v"
         target = parse_one(source, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
         self.assertTrue(target.endswith("[GREATEST(1, 0)][GREATEST(2, 0)] AS v"))
         self.validate_identity(target)
 
-        source = "SELECT CAST(make_array() AS INT[])[CAST(next_index() AS INT)]"
+        source = "SELECT (CAST(make_array() AS INT[]))[CAST(next_index() AS INT)]"
         target = parse_one(source, read="postgres").sql("doris")
         self.assertEqual(target.count("MAKE_ARRAY()"), 1)
         self.assertEqual(target.count("NEXT_INDEX()"), 1)
@@ -59,13 +59,48 @@ class TestDoris(Validator):
         self.validate_all("SELECT ARRAY(1, 2, 3)[-1]", read={"duckdb": "SELECT [1, 2, 3][-1]"})
         for source in (
             "SELECT (ARRAY[[1, 2], [3, 4]])[1]",
-            "SELECT CAST('[0:2]={1,2,3}' AS INT[])[0]",
+            "SELECT (CAST('[0:2]={1,2,3}' AS INT[]))[0]",
         ):
             with self.subTest(source=source):
                 with self.assertRaises(UnsupportedError):
                     parse_one(source, read="postgres").sql(
                         "doris", unsupported_level=ErrorLevel.RAISE
                     )
+
+    def test_postgres_array_index_coercion(self):
+        for source, rounded in (
+            ("1.5", "ROUND(1.5)"),
+            ("2.5", "ROUND(2.5)"),
+            ("-2.5", "ROUND(-2.5)"),
+            ("1.5::NUMERIC(4,1)", "ROUND(CAST(1.5 AS DECIMAL(4, 1)))"),
+            ("2.5::REAL", "ROUND_BANKERS(CAST(2.5 AS FLOAT))"),
+            ("2.5::DOUBLE PRECISION", "ROUND_BANKERS(CAST(2.5 AS DOUBLE))"),
+            ("i::REAL", "ROUND_BANKERS(CAST(i AS FLOAT))"),
+            ("i::NUMERIC(4,1)", "ROUND(CAST(i AS DECIMAL(4, 1)))"),
+            ("1.5 + 1", "ROUND(1.5 + 1)"),
+        ):
+            with self.subTest(source=source):
+                tree = parse_one(f"SELECT (ARRAY[10,20,30])[{source}] FROM t", read="postgres")
+                original = tree.copy()
+                target = tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE)
+                self.assertIn(f"[GREATEST(CAST({rounded} AS INT), 0)]", target)
+                self.assertEqual(tree, original)
+                self.assertEqual(exp.Expr.load(tree.dump()), tree)
+                self.validate_identity(target)
+
+        for literal in ("'0x2'", "'0b10'", "'0o2'", "' +0_2 '"):
+            target = parse_one(f"SELECT (ARRAY[10,20,30])[{literal}]", read="postgres").sql(
+                "doris", unsupported_level=ErrorLevel.RAISE
+            )
+            self.assertIn("[GREATEST(CAST('2' AS INT), 0)]", target)
+        with self.assertRaises(UnsupportedError):
+            parse_one("SELECT (ARRAY[10,20,30])[ABS(i)] FROM t", read="postgres").sql(
+                "doris", unsupported_level=ErrorLevel.RAISE
+            )
+        with self.assertRaises(UnsupportedError):
+            parse_one("SELECT (ARRAY[10,20,30])[i] FROM t", read="postgres").sql(
+                "doris", unsupported_level=ErrorLevel.RAISE
+            )
 
     def test_percentile_cont_array(self):
         source = "SELECT PERCENTILE_CONT(ARRAY[0.5, NULL]) WITHIN GROUP (ORDER BY x) AS xs FROM t"

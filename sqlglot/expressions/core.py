@@ -1987,6 +1987,7 @@ class Bracket(Expression, Condition):
         "returns_list_for_maps": False,
         "json_access": False,
         "negative_index": False,  # Whether negative indexes count from the end.
+        "index_input_type": False,  # Input type before implicit index coercion.
     }
 
     @property

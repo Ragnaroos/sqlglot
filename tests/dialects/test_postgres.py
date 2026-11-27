@@ -32,6 +32,10 @@ class TestPostgres(Validator):
             tree = parse_one(source, read="postgres")
             self.assertNotIn("negative_index", tree.find(exp.Bracket).args)
 
+        for index, dtype in (("2.5", exp.DType.DECIMAL), ("2.5::REAL", exp.DType.FLOAT)):
+            tree = parse_one(f"SELECT (ARRAY[1,2,3])[{index}]", read="postgres")
+            self.assertTrue(tree.find(exp.Bracket).args["index_input_type"].is_type(dtype))
+
     def test_array_element_type_contract(self):
         with self.assertRaises(ParseError):
             parse_one(
