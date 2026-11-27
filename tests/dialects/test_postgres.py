@@ -70,6 +70,13 @@ class TestPostgres(Validator):
                     "index_input_type", parse_one(source, read="postgres").find(exp.Bracket).args
                 )
 
+        for literal in ("[0:2]={1,2,3}", "{1,2,3}"):
+            tree = parse_one(
+                f"WITH t AS (SELECT CAST('{literal}' AS INT[]) AS a) SELECT a[0] FROM t",
+                read="postgres",
+            )
+            self.assertNotIn("negative_index", tree.find(exp.Bracket).args)
+
     def test_array_element_type_contract(self):
         with self.assertRaises(ParseError):
             parse_one(

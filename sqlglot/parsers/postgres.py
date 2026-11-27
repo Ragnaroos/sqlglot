@@ -601,18 +601,6 @@ class PostgresParser(parser.Parser):
 
         analysis = expression.copy()
         pairs = list(zip(brackets, analysis.find_all(exp.Bracket)))
-        for node in analysis.walk():
-            node.type = None
-            if node.is_number or (isinstance(node, exp.Neg) and node.this.is_number):
-                node.type = _array_element_type([node])
-            elif isinstance(node, exp.Cast) and node.to.is_type(*exp.DataType.NUMERIC_TYPES):
-                # Only the source numeric category is needed for index coercion.
-                node.type = exp.DataType.build(node.to.this)
-            elif isinstance(node, exp.Array) and (dtype := node.args.get("element_type")):
-                node.type = exp.DataType(
-                    this=exp.DType.ARRAY, expressions=[dtype.copy()], nested=True
-                )
-
         try:
             qualify(
                 analysis,
@@ -623,6 +611,19 @@ class PostgresParser(parser.Parser):
             )
         except OptimizeError:
             return expression
+
+        for node in analysis.walk():
+            # Cast.type falls back to its declared target when _type is None.
+            node.type = exp.DType.UNKNOWN if node.is_cast else None
+            if node.is_number or (isinstance(node, exp.Neg) and node.this.is_number):
+                node.type = _array_element_type([node])
+            elif isinstance(node, exp.Cast) and node.to.is_type(*exp.DataType.NUMERIC_TYPES):
+                # Only the source numeric category is needed for index coercion.
+                node.type = exp.DataType.build(node.to.this)
+            elif isinstance(node, exp.Array) and (dtype := node.args.get("element_type")):
+                node.type = exp.DataType(
+                    this=exp.DType.ARRAY, expressions=[dtype.copy()], nested=True
+                )
 
         # Reuse scope/VALUES inference without assuming generic function return
         # types or treating PostgreSQL decimal tokens as DOUBLE.
@@ -649,7 +650,8 @@ class PostgresParser(parser.Parser):
             "annotator": lambda annotator, node: annotator._set_type(
                 node,
                 node.to
-                if not node.to.is_type(exp.DType.ARRAY) or node.this.is_type(exp.DType.ARRAY)
+                if not node.to.is_type(exp.DType.ARRAY)
+                or (node.this.type and node.this.type.is_type(exp.DType.ARRAY))
                 else exp.DType.UNKNOWN,
             )
         }
@@ -657,16 +659,17 @@ class PostgresParser(parser.Parser):
             analysis, dialect=self.dialect, expression_metadata=metadata, overwrite_types=False
         )
         for bracket, inferred in pairs:
+            array_type = inferred.this.type
             if id(bracket) in pending and (
                 bracket.args.get("negative_index") is False
-                or inferred.this.is_type(exp.DType.ARRAY)
+                or (array_type and array_type.is_type(exp.DType.ARRAY))
             ):
                 index = bracket.expressions[0]
                 if index.type and not index.is_type(*exp.DataType.INTEGER_TYPES):
                     bracket.set("offset", self.dialect.INDEX_OFFSET)
                 bracket.set("negative_index", False)
-                if inferred.this.is_type(exp.DType.ARRAY):
-                    bracket.this.type = inferred.this.type.copy()
+                if array_type and array_type.is_type(exp.DType.ARRAY):
+                    bracket.this.type = array_type.copy()
                 dtype = inferred.expressions[0].type
                 if dtype and dtype.is_type(*exp.DataType.NUMERIC_TYPES):
                     bracket.set("index_input_type", dtype.copy())
