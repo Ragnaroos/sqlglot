@@ -585,6 +585,13 @@ class PostgresParser(parser.Parser):
             dtype = _array_element_type(expression.expressions)
             if dtype:
                 expression.set("element_type", dtype)
+        bracket = expression
+        while isinstance(bracket, exp.Bracket):
+            if bracket.this.is_type(exp.DType.ARRAY) and not any(
+                isinstance(index, exp.Slice) for index in bracket.expressions
+            ):
+                bracket.set("negative_index", False)
+            bracket = bracket.this
         return expression
 
     def build_cast(self, strict: bool, **kwargs) -> exp.Expr:

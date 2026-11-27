@@ -80,6 +80,35 @@ def _sample_aggregate_sql(
 
 
 class DorisGenerator(MySQLGenerator):
+    def bracket_sql(self, expression: exp.Bracket) -> str:
+        if expression.args.get("negative_index") is not False or expression.args.get("json_access"):
+            return super().bracket_sql(expression)
+
+        if (
+            expression.this.type
+            and expression.this.type.is_type(exp.DType.ARRAY)
+            and expression.this.type.expressions
+            and expression.this.type.expressions[0].is_type(exp.DType.ARRAY)
+            and not (
+                isinstance(expression.parent, exp.Bracket) and expression.parent.this is expression
+            )
+        ):
+            self.unsupported("PostgreSQL multidimensional arrays require all subscripts in Doris")
+
+        array = expression.this.unnest()
+        if (
+            isinstance(array, exp.Cast)
+            and array.this.is_string
+            and re.match(r"\s*\[", array.this.name)
+        ):
+            self.unsupported("PostgreSQL explicit array bounds are not supported in Doris")
+
+        indexes = self.bracket_offset_expressions(expression)
+        bracket = expression.copy()
+        bracket.set("expressions", [exp.func("GREATEST", index.copy(), 0) for index in indexes])
+        bracket.set("offset", self.dialect.INDEX_OFFSET)
+        return super().bracket_sql(bracket)
+
     INTEGER_SERIES_LENGTH = exp.maybe_parse(
         "CASE WHEN :start IS NULL OR :end IS NULL OR :step IS NULL THEN 0 "
         "WHEN (:step > 0 AND :start <= :end) OR (:step < 0 AND :start >= :end) "

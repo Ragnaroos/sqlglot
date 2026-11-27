@@ -893,6 +893,7 @@ class Parser:
     IDENTIFIER_TOKENS: t.ClassVar[frozenset] = frozenset({TokenType.VAR, TokenType.IDENTIFIER})
 
     BRACKETS: t.ClassVar[frozenset] = frozenset({TokenType.L_BRACKET, TokenType.L_BRACE})
+    NORMALIZE_ARRAY_INDEXES = True
 
     # Postfix tokens that prevent the bare column fast path
     COLUMN_POSTFIX_TOKENS: t.ClassVar[frozenset] = frozenset(
@@ -8497,12 +8498,15 @@ class Parser:
                     dialect=self.dialect,
                 )
 
-            expressions = apply_index_offset(
-                this, expressions, -self.dialect.INDEX_OFFSET, dialect=self.dialect
-            )
+            if self.NORMALIZE_ARRAY_INDEXES:
+                expressions = apply_index_offset(
+                    this, expressions, -self.dialect.INDEX_OFFSET, dialect=self.dialect
+                )
             this = self.expression(
                 exp.Bracket(this=this, expressions=expressions), comments=this.pop_comments()
             )
+            if not self.NORMALIZE_ARRAY_INDEXES:
+                this.set("offset", self.dialect.INDEX_OFFSET)
 
         self._add_comments(this)
         return self._parse_bracket(this)

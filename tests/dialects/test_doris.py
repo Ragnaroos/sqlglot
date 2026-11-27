@@ -7,6 +7,66 @@ from tests.dialects.test_dialect import Validator
 class TestDoris(Validator):
     dialect = "doris"
 
+    def test_postgres_array_subscripts(self):
+        for index in ("1", "2", "0", "-1", "4", "NULL::INT", "i", "CAST(i AS INT)"):
+            with self.subTest(index=index):
+                source = f"SELECT (ARRAY[1, 2, 3])[{index}] AS v FROM t"
+                tree = parse_one(source, read="postgres")
+                original = tree.copy()
+                target = tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE)
+                self.assertIn("[GREATEST(", target)
+                self.assertEqual(tree, original)
+                self.assertEqual(exp.Expr.load(tree.dump()), tree)
+                self.assertEqual(tree.sql("postgres"), original.sql("postgres"))
+                self.validate_identity(target)
+
+        self.validate_all(
+            "SELECT (CAST(ARRAY(1, 2, 3) AS ARRAY<INT>))[GREATEST(1, 0)]",
+            read={"postgres": "SELECT (ARRAY[1, 2, 3])[1]"},
+        )
+        self.validate_all(
+            "SELECT CAST(a AS ARRAY<INT>)[GREATEST(i, 0)] FROM t",
+            read={"postgres": "SELECT CAST(a AS INT[])[i] FROM t"},
+        )
+        source = "SELECT (ARRAY[[1, 2], [3, 4]])[1][2] AS v"
+        target = parse_one(source, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
+        self.assertTrue(target.endswith("[GREATEST(1, 0)][GREATEST(2, 0)] AS v"))
+        self.validate_identity(target)
+
+        source = "SELECT CAST(make_array() AS INT[])[CAST(next_index() AS INT)]"
+        target = parse_one(source, read="postgres").sql("doris")
+        self.assertEqual(target.count("MAKE_ARRAY()"), 1)
+        self.assertEqual(target.count("NEXT_INDEX()"), 1)
+
+    def test_array_subscript_source_isolation(self):
+        for source in (
+            "SELECT ARRAY(1, 2, 3)[1]",
+            "SELECT ARRAY(1, 2, 3)[0]",
+            "SELECT ARRAY(1, 2, 3)[-1]",
+            "SELECT ARRAY(1, 2, 3)[GREATEST(CAST(i AS INT), 0)] FROM t",
+            "SELECT ARRAY(1, 2, 3)[CAST(NULL AS INT)]",
+            "SELECT CAST(m AS MAP<INT, STRING>)[1] FROM t",
+            "SELECT CAST(m AS MAP<INT, STRING>)[-1] FROM t",
+            "SELECT CAST(j AS JSON)[0] FROM t",
+        ):
+            with self.subTest(source=source):
+                self.validate_identity(source)
+                self.assertEqual(
+                    source.count("GREATEST"),
+                    parse_one(source, read="doris").sql("doris").count("GREATEST"),
+                )
+        self.validate_all("SELECT ARRAY(1, 2, 3)[1]", read={"duckdb": "SELECT [1, 2, 3][1]"})
+        self.validate_all("SELECT ARRAY(1, 2, 3)[-1]", read={"duckdb": "SELECT [1, 2, 3][-1]"})
+        for source in (
+            "SELECT (ARRAY[[1, 2], [3, 4]])[1]",
+            "SELECT CAST('[0:2]={1,2,3}' AS INT[])[0]",
+        ):
+            with self.subTest(source=source):
+                with self.assertRaises(UnsupportedError):
+                    parse_one(source, read="postgres").sql(
+                        "doris", unsupported_level=ErrorLevel.RAISE
+                    )
+
     def test_percentile_cont_array(self):
         source = "SELECT PERCENTILE_CONT(ARRAY[0.5, NULL]) WITHIN GROUP (ORDER BY x) AS xs FROM t"
         expected = (

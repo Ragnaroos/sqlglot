@@ -9,6 +9,7 @@ from sqlglot.tokens import TokenType
 
 
 class Doris(MySQL):
+    INDEX_OFFSET = 1
     COLUMN_ALIAS_PRECEDENCE = {
         **MySQL.COLUMN_ALIAS_PRECEDENCE,
         exp.Having: AliasPrecedence.ALIAS,
