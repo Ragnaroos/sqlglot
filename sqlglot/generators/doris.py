@@ -25,12 +25,51 @@ def _lag_lead_sql(self, expression: exp.Lag | exp.Lead) -> str:
 
 
 class DorisGenerator(MySQLGenerator):
+    def _ordered_arrayagg_sql(self, expression: exp.ArrayAgg) -> str | None:
+        order = expression.this
+        if not isinstance(order, exp.Order) or expression.args.get("nulls_excluded"):
+            return None
+        context = expression.find_ancestor(exp.Window, exp.Filter, exp.WithinGroup, exp.Select)
+        if isinstance(context, (exp.Window, exp.Filter, exp.WithinGroup)):
+            return None
+
+        this = order.this
+        if isinstance(this, exp.Distinct) and len(this.expressions) != 1:
+            return None
+        value = this.expressions[0] if isinstance(this, exp.Distinct) else this
+        if (
+            len(order.expressions) != 1
+            or order.expressions[0].this != value
+            or value.find(exp.Query, exp.Collate)
+            or any(not isinstance(node, exp.Cast) for node in value.find_all(exp.Func))
+        ):
+            return None
+
+        ordered = order.expressions[0]
+        all_values = exp.ArrayAgg(this=this.copy())
+        nonnull_values = exp.ArrayAgg(this=this.copy(), nulls_excluded=True)
+        null_count = exp.ArraySize(this=all_values.copy()) - exp.ArraySize(
+            this=nonnull_values.copy()
+        )
+        nulls = self.func(
+            "ARRAY_SLICE", self.func("ARRAY_SORT", all_values), exp.Literal.number(1), null_count
+        )
+        nonnull = self.func(
+            "ARRAY_REVERSE_SORT" if ordered.args.get("desc") else "ARRAY_SORT", nonnull_values
+        )
+        parts = (nulls, nonnull) if ordered.args.get("nulls_first") else (nonnull, nulls)
+        sql = self.func("ARRAY_CONCAT", *parts)
+        if expression.args.get("null_on_empty"):
+            return self.func("NULLIF", sql, exp.array())
+        return sql
+
     def match_sql(self, expression: exp.Match) -> str:
         kind = expression.text("kind")
         sql = self.binary(expression, f"MATCH_{kind}" if kind else "MATCH")
         analyzer = self.sql(expression, "analyzer")
         return f"{sql} USING ANALYZER {analyzer}" if analyzer else sql
 
+    ARRAY_SIZE_NAME = "ARRAY_SIZE"
     LAST_DAY_SUPPORTS_DATE_PART = False
     NULL_ORDERING_SUPPORTED: bool | None = True
     SUPPORTS_ALTER_COLUMN_NULLABILITY = False
@@ -622,6 +661,9 @@ class DorisGenerator(MySQLGenerator):
         return self.func("ARRAY", *args)
 
     def arrayagg_sql(self, expression: exp.ArrayAgg) -> str:
+        ordered = self._ordered_arrayagg_sql(expression)
+        if ordered is not None:
+            return ordered
         name = "COLLECT_LIST" if expression.args.get("nulls_excluded") else "ARRAY_AGG"
         sql = self.func(name, expression.this)
         if isinstance(expression.this, exp.Order) or isinstance(
