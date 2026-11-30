@@ -13,6 +13,7 @@ from sqlglot.dialects.dialect import (
     parse_postgres_array_literal,
 )
 from sqlglot.helper import is_int, seq_get
+from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.parser import IsPredicatePrecedence, binary_range_parser
 from sqlglot.tokens import TokenType
@@ -579,6 +580,101 @@ class PostgresParser(parser.Parser):
 
         return exp.DataType.build(udt_type, udt=True)
 
+    def _parse_statement(self) -> exp.Expr | None:
+        expression = super()._parse_statement()
+        if expression is None:
+            return expression
+
+        brackets = list(expression.find_all(exp.Bracket))
+        pending = {
+            id(bracket)
+            for bracket in brackets
+            if "index_input_type" not in bracket.args
+            and len(bracket.expressions) == 1
+            and not isinstance(bracket.expressions[0], exp.Slice)
+            and not bracket.args.get("json_access")
+        }
+        if not pending:
+            return expression
+
+        from sqlglot.optimizer.qualify import qualify
+
+        analysis = expression.copy()
+        pairs = list(zip(brackets, analysis.find_all(exp.Bracket)))
+        try:
+            qualify(
+                analysis,
+                dialect=self.dialect,
+                expand_alias_refs=False,
+                expand_stars=False,
+                quote_identifiers=False,
+            )
+        except OptimizeError:
+            return expression
+
+        for node in analysis.walk():
+            # Cast.type falls back to its declared target when _type is None.
+            node.type = exp.DType.UNKNOWN if node.is_cast else None
+            if node.is_number or (isinstance(node, exp.Neg) and node.this.is_number):
+                node.type = _array_element_type([node])
+            elif isinstance(node, exp.Cast) and node.to.is_type(*exp.DataType.NUMERIC_TYPES):
+                # Only the source numeric category is needed for index coercion.
+                node.type = exp.DataType.build(node.to.this)
+            elif isinstance(node, exp.Array) and (dtype := node.args.get("element_type")):
+                node.type = exp.DataType(
+                    this=exp.DType.ARRAY, expressions=[dtype.copy()], nested=True
+                )
+
+        # Reuse scope/VALUES inference without assuming generic function return
+        # types or treating PostgreSQL decimal tokens as DOUBLE.
+        metadata = {
+            kind: spec
+            for kind, spec in self.dialect.EXPRESSION_METADATA.items()
+            if kind
+            in (
+                exp.Alias,
+                exp.Paren,
+                exp.Abs,
+                exp.Add,
+                exp.Sub,
+                exp.Mul,
+                exp.Mod,
+                exp.Neg,
+                exp.Cast,
+                exp.TryCast,
+                exp.Null,
+                exp.Bracket,
+            )
+        }
+        metadata[exp.Cast] = {
+            "annotator": lambda annotator, node: annotator._set_type(
+                node,
+                node.to
+                if not node.to.is_type(exp.DType.ARRAY)
+                or (node.this.type and node.this.type.is_type(exp.DType.ARRAY))
+                else exp.DType.UNKNOWN,
+            )
+        }
+        annotate_types(
+            analysis, dialect=self.dialect, expression_metadata=metadata, overwrite_types=False
+        )
+        for bracket, inferred in pairs:
+            array_type = inferred.this.type
+            if id(bracket) in pending and (
+                bracket.args.get("negative_index") is False
+                or (array_type and array_type.is_type(exp.DType.ARRAY))
+            ):
+                index = bracket.expressions[0]
+                if index.type and not index.is_type(*exp.DataType.INTEGER_TYPES):
+                    bracket.set("offset", self.dialect.INDEX_OFFSET)
+                bracket.set("negative_index", False)
+                if array_type and array_type.is_type(exp.DType.ARRAY):
+                    bracket.this.type = array_type.copy()
+                dtype = inferred.expressions[0].type
+                if dtype and dtype.is_type(*exp.DataType.NUMERIC_TYPES):
+                    bracket.set("index_input_type", dtype.copy())
+        return expression
+
     def _parse_bracket(self, this: exp.Expr | None = None) -> exp.Expr | None:
         expression = super()._parse_bracket(this)
         if isinstance(expression, exp.Array) and "element_type" not in expression.args:
@@ -603,6 +699,9 @@ class PostgresParser(parser.Parser):
                         dtype = _array_element_type([index])
                     if dtype:
                         bracket.set("index_input_type", dtype.copy())
+                    elif index.type and not index.is_type(*exp.DataType.INTEGER_TYPES):
+                        # The base parser only normalizes already-integer indexes.
+                        bracket.set("offset", self.dialect.INDEX_OFFSET)
             bracket = bracket.this
         return expression
 

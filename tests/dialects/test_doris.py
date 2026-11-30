@@ -102,6 +102,58 @@ class TestDoris(Validator):
                 "doris", unsupported_level=ErrorLevel.RAISE
             )
 
+    def test_postgres_array_scope_subscripts(self):
+        for source, expected in (
+            (
+                "SELECT (ARRAY[10,20,30])[i] FROM (VALUES (2), (NULL)) t(i)",
+                "[GREATEST(i, 0)]",
+            ),
+            (
+                "SELECT (ARRAY[10,20,30])[i+1] FROM (VALUES (1), (NULL)) t(i)",
+                "[GREATEST(i + 1, 0)]",
+            ),
+            (
+                "SELECT (ARRAY[10,20,30])[ABS(i)] FROM (VALUES (2.5)) t(i)",
+                "[GREATEST(CAST(ROUND(ABS(i)) AS INT), 0)]",
+            ),
+            (
+                "WITH t AS (SELECT 2.5 AS i) SELECT (ARRAY[10,20,30])[i] FROM t",
+                "[GREATEST(CAST(ROUND(i) AS INT), 0)]",
+            ),
+            (
+                "WITH t AS (SELECT 2.5::REAL AS i) SELECT (ARRAY[10,20,30])[i] FROM t",
+                "[GREATEST(CAST(ROUND_BANKERS(i) AS INT), 0)]",
+            ),
+            (
+                "WITH t AS (SELECT ARRAY[10,20,30] AS a) SELECT a[-1] FROM t",
+                "a[GREATEST(-1, 0)]",
+            ),
+            (
+                "WITH t AS (SELECT ARRAY[10,20,30] AS a,2 AS i) SELECT a[i] FROM t",
+                "a[GREATEST(i, 0)]",
+            ),
+            (
+                "WITH t AS (SELECT ARRAY[[1,2],[3,4]] AS a) SELECT a[1][-1] FROM t",
+                "a[GREATEST(1, 0)][GREATEST(-1, 0)]",
+            ),
+        ):
+            with self.subTest(source=source):
+                tree = parse_one(source, read="postgres")
+                original = tree.copy()
+                target = tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE)
+                self.assertIn(expected, target)
+                self.assertEqual(tree, original)
+                self.assertEqual(exp.Expr.load(tree.dump()), tree)
+                self.validate_identity(target)
+
+        for source in (
+            "SELECT (ARRAY[1,2,3])[unknown_udf(i)] FROM (VALUES (2)) t(i)",
+            "SELECT (ARRAY[1,2,3])[i] FROM (VALUES (2)) t(i), (VALUES (1)) s(i)",
+            "WITH t AS (SELECT ARRAY[[1,2],[3,4]] AS a) SELECT a[1] FROM t",
+        ):
+            with self.subTest(source=source), self.assertRaises(UnsupportedError):
+                parse_one(source, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
+
     def test_percentile_cont_array(self):
         source = "SELECT PERCENTILE_CONT(ARRAY[0.5, NULL]) WITHIN GROUP (ORDER BY x) AS xs FROM t"
         expected = (

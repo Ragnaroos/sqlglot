@@ -36,6 +36,47 @@ class TestPostgres(Validator):
             tree = parse_one(f"SELECT (ARRAY[1,2,3])[{index}]", read="postgres")
             self.assertTrue(tree.find(exp.Bracket).args["index_input_type"].is_type(dtype))
 
+    def test_array_index_scope_types(self):
+        for value, dtype in (
+            ("2", exp.DType.INT),
+            ("2147483648", exp.DType.BIGINT),
+            ("-2147483648", exp.DType.INT),
+            ("2.5", exp.DType.DECIMAL),
+            ("2.500000000000000001", exp.DType.DECIMAL),
+            ("2.5::NUMERIC(4,1)", exp.DType.DECIMAL),
+            ("2.5::REAL", exp.DType.FLOAT),
+            ("2.5::DOUBLE PRECISION", exp.DType.DOUBLE),
+        ):
+            for index in ("i", "ABS(i)", "i + 1"):
+                with self.subTest(value=value, index=index):
+                    tree = parse_one(
+                        f"SELECT (ARRAY[10,20,30])[{index}] FROM (VALUES ({value}), (NULL)) t(i)",
+                        read="postgres",
+                    )
+                    bracket = tree.find(exp.Bracket)
+                    self.assertTrue(bracket.args["index_input_type"].is_type(dtype))
+                    self.assertEqual(bracket.args["offset"], 1)
+                    self.assertEqual(exp.Expr.load(tree.dump()), tree)
+                    self.assertEqual(parse_one(tree.sql("postgres"), read="postgres"), tree)
+
+        for source in (
+            "SELECT (ARRAY[1,2,3])[i] FROM physical_table",
+            "SELECT (ARRAY[1,2,3])[unknown_udf(i)] FROM (VALUES (2)) t(i)",
+            "SELECT (ARRAY[1,2,3])[i] FROM (VALUES (2)) t(i), (VALUES (1)) s(i)",
+            "WITH t AS (SELECT '2' AS i) SELECT (ARRAY[1,2,3])[i] FROM t",
+        ):
+            with self.subTest(source=source):
+                self.assertNotIn(
+                    "index_input_type", parse_one(source, read="postgres").find(exp.Bracket).args
+                )
+
+        for literal in ("[0:2]={1,2,3}", "{1,2,3}"):
+            tree = parse_one(
+                f"WITH t AS (SELECT CAST('{literal}' AS INT[]) AS a) SELECT a[0] FROM t",
+                read="postgres",
+            )
+            self.assertNotIn("negative_index", tree.find(exp.Bracket).args)
+
     def test_array_element_type_contract(self):
         with self.assertRaises(ParseError):
             parse_one(
