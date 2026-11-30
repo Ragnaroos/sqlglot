@@ -96,12 +96,42 @@ class DorisGenerator(MySQLGenerator):
             self.unsupported("PostgreSQL multidimensional arrays require all subscripts in Doris")
 
         array = expression.this.unnest()
+        lower_bound = 1
+        bounded_array = None
         if (
             isinstance(array, exp.Cast)
             and array.this.is_string
             and re.match(r"\s*\[", array.this.name)
         ):
-            self.unsupported("PostgreSQL explicit array bounds are not supported in Doris")
+            bounds = re.fullmatch(
+                r"\s*\[([+-]?[0-9]{1,10}):([+-]?[0-9]{1,10})\]\s*=\s*(\{.*\})\s*",
+                array.this.name,
+                re.DOTALL,
+            )
+            element_type = array.to.expressions[0] if array.to.expressions else None
+            values = parse_postgres_array_literal(bounds[3]) if bounds else None
+            if (
+                bounds
+                and values is not None
+                and element_type
+                and element_type.is_type(
+                    exp.DType.SMALLINT,
+                    exp.DType.INT,
+                    exp.DType.BIGINT,
+                    exp.DType.TEXT,
+                    exp.DType.BOOLEAN,
+                )
+                and -(2**31) <= int(bounds[1]) <= int(bounds[2]) < 2**31 - 1
+                and len(values.expressions) == int(bounds[2]) - int(bounds[1]) + 1
+            ):
+                lower_bound = int(bounds[1])
+                values.set("element_type", element_type.copy())
+                bounded_array = exp.Paren(this=values)
+            else:
+                self.unsupported(
+                    "Doris requires valid constant one-dimensional PostgreSQL array bounds "
+                    "and a supported element type"
+                )
 
         indexes = self.bracket_offset_expressions(expression)
         if len(indexes) != 1:
@@ -120,6 +150,11 @@ class DorisGenerator(MySQLGenerator):
             exp.DType.UNKNOWN, exp.DType.DECIMAL, exp.DType.FLOAT, exp.DType.DOUBLE
         ):
             self.unsupported("Cannot determine the PostgreSQL array index input type")
+        if bounded_array is not None:
+            bracket.set("this", bounded_array)
+            # Source indexes are INT32; widening before shifting avoids overflow
+            # when a valid source lower bound is near either INT32 limit.
+            index = exp.cast(index, exp.DType.BIGINT) + exp.Literal.number(1 - lower_bound)
         bracket.set("expressions", [exp.func("GREATEST", index, 0)])
         bracket.set("offset", self.dialect.INDEX_OFFSET)
         return super().bracket_sql(bracket)

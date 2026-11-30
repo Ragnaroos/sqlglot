@@ -59,7 +59,7 @@ class TestDoris(Validator):
         self.validate_all("SELECT ARRAY(1, 2, 3)[-1]", read={"duckdb": "SELECT [1, 2, 3][-1]"})
         for source in (
             "SELECT (ARRAY[[1, 2], [3, 4]])[1]",
-            "SELECT (CAST('[0:2]={1,2,3}' AS INT[]))[0]",
+            "SELECT (CAST('[0:1][0:1]={{1,2},{3,4}}' AS INT[]))[0][0]",
         ):
             with self.subTest(source=source):
                 with self.assertRaises(UnsupportedError):
@@ -153,6 +153,49 @@ class TestDoris(Validator):
         ):
             with self.subTest(source=source), self.assertRaises(UnsupportedError):
                 parse_one(source, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
+
+    def test_postgres_array_constant_bounds(self):
+        for bounds, shift in (("[0:2]", 1), ("[-2:0]", 3), ("[5:7]", -4)):
+            for index in ("-2", "0", "2", "NULL::INT", "i", "i+1", "2.5"):
+                with self.subTest(bounds=bounds, index=index):
+                    source = (
+                        f"SELECT (CAST('{bounds}={{1,NULL,3}}' AS INT[]))[{index}] AS v "
+                        "FROM (VALUES (0), (NULL)) t(i)"
+                    )
+                    tree = parse_one(source, read="postgres")
+                    original = tree.copy()
+                    target = tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE)
+                    self.assertIn(f"AS BIGINT) + {shift}", target)
+                    self.assertNotIn(bounds, target)
+                    self.assertEqual(tree, original)
+                    self.assertEqual(exp.Expr.load(tree.dump()), tree)
+                    self.assertEqual(parse_one(tree.sql("postgres"), read="postgres"), tree)
+                    self.validate_identity(target)
+
+        for dtype, values in (
+            ("SMALLINT", "1,NULL,3"),
+            ("BIGINT", "9223372036854775807,NULL,3"),
+            ("TEXT", '"a,b",NULL,"世界"'),
+            ("BOOLEAN", "true,NULL,false"),
+        ):
+            source = f"SELECT (CAST('[0:2]={{{values}}}' AS {dtype}[]))[0]"
+            target = parse_one(source, read="postgres").sql(
+                "doris", unsupported_level=ErrorLevel.RAISE
+            )
+            self.assertIn("GREATEST(CAST(0 AS BIGINT) + 1, 0)", target)
+            self.validate_identity(target)
+
+        for literal, dtype in (
+            ("[0:2]={1,2}", "INT"),
+            ("[0:1][0:1]={{1,2},{3,4}}", "INT"),
+            ("[2147483648:2147483650]={1,2,3}", "INT"),
+            ("[2147483645:2147483647]={1,2,3}", "INT"),
+            ("[0:2]={1.25,NULL,2.00}", "NUMERIC"),
+        ):
+            with self.subTest(literal=literal), self.assertRaises(UnsupportedError):
+                parse_one(f"SELECT (CAST('{literal}' AS {dtype}[]))[0]", read="postgres").sql(
+                    "doris", unsupported_level=ErrorLevel.RAISE
+                )
 
     def test_percentile_cont_array(self):
         source = "SELECT PERCENTILE_CONT(ARRAY[0.5, NULL]) WITHIN GROUP (ORDER BY x) AS xs FROM t"
