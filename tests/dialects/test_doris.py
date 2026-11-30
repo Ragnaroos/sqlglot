@@ -904,14 +904,18 @@ class TestDoris(Validator):
             "ARRAY[-CAST(NULL AS NUMERIC(50,0))]",
             "ARRAY[-(-CAST(1e40 AS NUMERIC(50,0)))]",
             "ARRAY[-CAST('-1.245' AS NUMERIC(6,2))::NUMERIC(6,1)]",
+            "ARRAY[-CAST('0.99999999999999999999999999999999999999' AS NUMERIC(38,38))]",
+            "ARRAY[-CAST(x AS NUMERIC(38,38)), -CAST(NULL AS NUMERIC(38,38))]",
+            "ARRAY[-CAST(x AS NUMERIC(76,76))]::NUMERIC(76,75)[]",
         ):
             with self.subTest(source):
                 tree = parse_one(source, read="postgres")
                 before = tree.copy()
                 target = tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE)
                 self.assertEqual(tree, before)
-                self.assertIn("_pg_numeric_sign_", target)
-                self.assertIn("IS NULL", target)
+                self.assertIn("NEGATIVE(", target)
+                self.assertNotIn("_pg_numeric_sign_", target)
+                self.assertNotIn("CONCAT(", target)
                 self.assertNotIn("-ARRAY_MAP", target)
                 self.validate_identity(target)
         self.assertEqual(
