@@ -3773,6 +3773,18 @@ OPTIONS (
         )
 
     def test_string_agg(self):
+        for args, separator in (("x", "','"), ("x, ''", "''")):
+            ordered = (
+                "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+                f"STRUCT(y AS sort_key, x AS value)))).value, ARRAY()), {separator})"
+            )
+            self.validate_all(
+                f"STRING_AGG({args} ORDER BY y)",
+                write={"spark, version=3.5": ordered, "databricks, version=16.3": ordered},
+            )
+        self.validate_all(
+            "STRING_AGG(x, ',' LIMIT 2)", write={"spark, version=3.5": UnsupportedError}
+        )
         self.validate_identity("STRING_AGG(a, ' & ')")
         self.validate_identity("STRING_AGG(DISTINCT a, ' & ')")
         self.validate_identity("STRING_AGG(a, ' & ' ORDER BY LENGTH(a))")
@@ -4069,6 +4081,35 @@ OPTIONS (
         self.assertEqual(self.parse_one(sql).sql("bigquery", pretty=True), expected)
 
     def test_unnest_with_offset(self):
+        self.validate_all(
+            "SELECT x, off FROM UNNEST([10, 20, 30]) AS x WITH OFFSET AS off",
+            write={
+                "duckdb": "SELECT x, off FROM (SELECT unnest AS x, ordinality - 1 AS off FROM UNNEST([10, 20, 30]) WITH ORDINALITY)",
+                "postgres": "SELECT x, off FROM (SELECT unnest AS x, ordinality - 1 AS off FROM UNNEST(ARRAY[10, 20, 30]) WITH ORDINALITY) AS x",
+                "trino": "SELECT x, off FROM (SELECT _value AS x, _ordinality - 1 AS off FROM UNNEST(ARRAY[10, 20, 30]) WITH ORDINALITY AS _u(_value, _ordinality))",
+            },
+        )
+        self.validate_all(
+            "WITH t AS (SELECT [10, 20] AS arr) SELECT x, off FROM t CROSS JOIN UNNEST(t.arr) AS x WITH OFFSET AS off WHERE off = 1",
+            write={
+                "postgres": "WITH t AS (SELECT ARRAY[10, 20] AS arr) SELECT x, off FROM t CROSS JOIN LATERAL (SELECT unnest AS x, ordinality - 1 AS off FROM UNNEST(t.arr) WITH ORDINALITY) AS x WHERE off = 1",
+                "trino": "WITH t AS (SELECT ARRAY[10, 20] AS arr) SELECT x, off FROM t CROSS JOIN LATERAL (SELECT _value AS x, _ordinality - 1 AS off FROM UNNEST(t.arr) WITH ORDINALITY AS _u(_value, _ordinality)) WHERE off = 1",
+            },
+        )
+        self.validate_all(
+            "WITH t AS (SELECT [10, 20] AS arr) SELECT * FROM t CROSS JOIN UNNEST(t.arr) AS x WITH OFFSET WHERE offset = 1",
+            write={
+                "duckdb": 'WITH t AS (SELECT [10, 20] AS arr) SELECT * FROM t CROSS JOIN (SELECT unnest AS x, ordinality - 1 AS "offset" FROM UNNEST(t.arr) WITH ORDINALITY) WHERE "offset" = 1',
+            },
+        )
+        self.validate_all(
+            "SELECT _t0.*, off FROM (SELECT 42 AS id) AS _t0 CROSS JOIN UNNEST(ARRAY(SELECT x FROM UNNEST([7]) AS x)) AS y /* value */ WITH OFFSET AS off",
+            write={
+                "duckdb": "SELECT _t0.*, off FROM (SELECT 42 AS id) AS _t0 CROSS JOIN (SELECT unnest AS y /* value */, ordinality - 1 AS off FROM UNNEST(ARRAY(SELECT x FROM UNNEST([7]) AS _t0(x))) WITH ORDINALITY)",
+                "postgres": "SELECT _t0.*, off FROM (SELECT 42 AS id) AS _t0 CROSS JOIN LATERAL (SELECT unnest AS y /* value */, ordinality - 1 AS off FROM UNNEST(ARRAY(SELECT x FROM UNNEST(ARRAY[7]) AS _t0(x))) WITH ORDINALITY) AS y",
+            },
+        )
+
         for offset, alias in (("", "offset"), (" AS pos", "pos")):
             self.validate_all(
                 f"SELECT x, {alias} FROM UNNEST([10, 20]) AS x WITH OFFSET{offset} ORDER BY {alias}",
