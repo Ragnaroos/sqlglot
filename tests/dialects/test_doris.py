@@ -898,6 +898,28 @@ class TestDoris(Validator):
                 self.assertEqual(exp.Expression.load(tree.dump()), tree)
                 self.assertEqual(parse_one(tree.sql("postgres"), read="postgres"), tree)
 
+    def test_postgres_numeric_array_input_rounding(self):
+        for value in ("1e-100", "-1e-100", "1.245" + "0" * 80, "1.244" + "9" * 80):
+            source = f"ARRAY[CAST('{value}' AS NUMERIC(6,2)), NULL::NUMERIC(6,2)]"
+            tree = parse_one(source, read="postgres")
+            before = tree.copy()
+            target = tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE)
+            self.assertEqual(tree, before)
+            self.assertIn("_pg_numeric_cast_0", target)
+            self.assertIn("DECIMAL(6, 2)", target)
+            self.assertEqual(exp.Expression.load(tree.dump()), tree)
+            self.validate_identity(target)
+
+        for source in (
+            "ARRAY[1e-100]",
+            "ARRAY[1e100]",
+            "ARRAY['1e-100']::NUMERIC[]",
+            "ARRAY['1e-10001'::NUMERIC(6,2)]",
+            f"ARRAY['0.{'0' * 4096}1'::NUMERIC(6,2)]",
+        ):
+            with self.subTest(source), self.assertRaises(UnsupportedError):
+                parse_one(source, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
+
     def test_postgres_negated_numeric_array_elements(self):
         for source in (
             "ARRAY[-CAST(1e40 AS NUMERIC(50,0))]",
