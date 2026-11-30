@@ -286,6 +286,7 @@ def _left_right_sql(self: PostgresGenerator, expression: exp.Left | exp.Right) -
 
 
 class PostgresGenerator(generator.Generator):
+    DAYOFWEEK_ZERO_BASED = True
     SELECT_KINDS = ()
     VARIANCE_NAME = "VAR_SAMP"
     DATE_PART_WITH_EXPRESSION = "DATE_PART"
@@ -505,6 +506,9 @@ class PostgresGenerator(generator.Generator):
         post_sql = self.expressions(sqls=post_with, sep=" ", indent=False)
         return sql + self.seg(post_sql, sep=" " if sql else "") if post_sql else sql
 
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.sql(exp.Extract(this=exp.var("DOW"), expression=expression.this))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         if not expression.args.get("date_part"):
             return super().extract_sql(expression)
@@ -591,6 +595,12 @@ class PostgresGenerator(generator.Generator):
                     self.unsupported("Unsupported JSON_ARRAY_ELEMENTS with offset")
 
                 return f"JSON_ARRAY_ELEMENTS({arg_as_json}){alias}"
+
+            # PostgreSQL before 16 requires an alias for subqueries in FROM.
+            if query := transforms.unnest_with_offset(expression, require_alias=True):
+                if isinstance(expression.parent, exp.Join):
+                    return self.sql(exp.Lateral(this=query))
+                return self.sql(query)
 
         return super().unnest_sql(expression)
 
@@ -683,6 +693,15 @@ class PostgresGenerator(generator.Generator):
 
         predicate = exp.SimilarTo(this=expression.this, expression=expression.expression)
         return self.sql(exp.paren(predicate, copy=False))
+
+    # PostgreSQL reads adjacent +~ and ~+ as single operator names.
+    def pos_sql(self, expression: exp.Pos) -> str:
+        operand = self.sql(expression, "this")
+        return f"+ {operand}" if operand.startswith("~") else f"+{operand}"
+
+    def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
+        operand = self.sql(expression, "this")
+        return f"~ {operand}" if operand.startswith("+") else f"~{operand}"
 
     def regexplike_sql(self, expression: exp.RegexpLike) -> str:
         flag = expression.args.get("flag")
