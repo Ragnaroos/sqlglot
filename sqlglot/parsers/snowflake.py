@@ -6,6 +6,7 @@ from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
     Dialect,
     binary_from_function,
+    build_dayofweek_zero_based,
     build_default_decimal_type,
     build_formatted_time,
     build_like,
@@ -352,6 +353,7 @@ class SnowflakeParser(parser.Parser):
     IDENTIFY_PIVOT_STRINGS = True
     TYPED_LAMBDA_ARGS = True
     DEFAULT_SAMPLING_METHOD = "BERNOULLI"
+    STRING_AGG_DEFAULT_SEPARATOR = ""
     COLON_IS_VARIANT_EXTRACT = True
     JSON_EXTRACT_REQUIRES_JSON_EXPRESSION = True
     SUPPORTS_NTH_VALUE_FROM_MODIFIER = True
@@ -548,6 +550,8 @@ class SnowflakeParser(parser.Parser):
             date_part_boundary=True,
         ),
         "DAYNAME": lambda args: exp.Dayname(this=seq_get(args, 0), abbreviated=True),
+        # With the default WEEK_START = 0, Sunday is zero.
+        "DAYOFWEEK": build_dayofweek_zero_based,
         "DAYOFWEEKISO": exp.DayOfWeekIso.from_arg_list,
         "DIV0": _build_if_from_div0,
         "DIV0NULL": _build_if_from_div0null,
@@ -1118,8 +1122,7 @@ class SnowflakeParser(parser.Parser):
 
     def _parse_listagg(self) -> exp.GroupConcat:
         expression = self._parse_string_agg()
-        if expression.args.get("separator") is None:
-            expression.set("separator", exp.Literal.string(""))
+        expression.set("empty_string_on_empty", True)
         return expression
 
     def _parse_object_construct_keep_null(self) -> exp.JSONObject:

@@ -14,6 +14,7 @@ from sqlglot.dialects.dialect import (
 )
 from sqlglot.generators.mysql import MySQLGenerator
 from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.scope import find_in_scope
 
 
 _PG_INTEGER_INPUT = re.compile(
@@ -217,75 +218,43 @@ class DorisGenerator(MySQLGenerator):
         )
         return super().explodinggenerateseries_sql(expression)
 
-    def filter_sql(self, expression: exp.Filter) -> str:
-        aggregate = expression.this
-        if (
-            type(aggregate) not in (exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count, exp.AnyValue)
-            or isinstance(expression.find_ancestor(exp.Window, exp.Select), exp.Window)
-            or isinstance(aggregate.this, exp.Order)
-            or aggregate.expressions
-            or any(column.is_star for column in aggregate.find_all(exp.Column))
-            or (isinstance(aggregate.this, exp.Distinct) and len(aggregate.this.expressions) != 1)
-        ):
-            return super().filter_sql(expression)
-
-        if isinstance(aggregate, exp.Count) and (aggregate.this is None or aggregate.this.is_star):
-            aggregate = aggregate.copy()
-            aggregate.set(
-                "this",
-                exp.If(
-                    this=expression.expression.this.copy(),
-                    true=exp.Literal.number(1),
-                    false=exp.null(),
-                ),
-            )
-            return self.sql(aggregate)
-
-        return no_filter_sql(self, expression.copy())
-
-    def arrayagg_sql(self, expression: exp.ArrayAgg) -> str:
+    def _ordered_arrayagg_sql(self, expression: exp.ArrayAgg) -> str | None:
+        order = expression.this
+        if not isinstance(order, exp.Order) or expression.args.get("nulls_excluded"):
+            return None
         context = expression.find_ancestor(exp.Window, exp.Filter, exp.WithinGroup, exp.Select)
         if isinstance(context, (exp.Window, exp.Filter, exp.WithinGroup)):
-            return self.func("COLLECT_LIST", expression.this)
+            return None
 
-        this = expression.this
-        order = this if isinstance(this, exp.Order) else None
-        if order:
-            this = order.this
-            if isinstance(this, exp.Distinct) and len(this.expressions) != 1:
-                return self.func("COLLECT_LIST", expression.this)
-            value = this.expressions[0] if isinstance(this, exp.Distinct) else this
-            if (
-                len(order.expressions) != 1
-                or order.expressions[0].this != value
-                or value.find(exp.Query, exp.Collate)
-                or any(not isinstance(node, exp.Cast) for node in value.find_all(exp.Func))
-            ):
-                return self.func("COLLECT_LIST", expression.this)
+        this = order.this
+        if isinstance(this, exp.Distinct) and len(this.expressions) != 1:
+            return None
+        value = this.expressions[0] if isinstance(this, exp.Distinct) else this
+        if (
+            len(order.expressions) != 1
+            or order.expressions[0].this != value
+            or value.find(exp.Query, exp.Collate)
+            or any(not isinstance(node, exp.Cast) for node in value.find_all(exp.Func))
+        ):
+            return None
 
-        if expression.args.get("nulls_excluded"):
-            return self.func("COLLECT_LIST", expression.this)
-
-        aggregate = self.func("ARRAY_AGG", this)
-        if order:
-            # Slice the NULL prefix; Doris rejects lambda arguments in HAVING.
-            ordered = order.expressions[0]
-            all_values = exp.ArrayAgg(this=this.copy())
-            nonnull_values = exp.ArrayAgg(this=this.copy(), nulls_excluded=True)
-            null_count = exp.ArraySize(this=all_values) - exp.ArraySize(this=nonnull_values.copy())
-            nulls = self.func(
-                "ARRAY_SLICE", self.func("ARRAY_SORT", aggregate), exp.Literal.number(1), null_count
-            )
-            nonnull = self.func(
-                "ARRAY_REVERSE_SORT" if ordered.args.get("desc") else "ARRAY_SORT", nonnull_values
-            )
-            parts = (nulls, nonnull) if ordered.args.get("nulls_first") else (nonnull, nulls)
-            aggregate = self.func("ARRAY_CONCAT", *parts)
-
+        ordered = order.expressions[0]
+        all_values = exp.ArrayAgg(this=this.copy())
+        nonnull_values = exp.ArrayAgg(this=this.copy(), nulls_excluded=True)
+        null_count = exp.ArraySize(this=all_values.copy()) - exp.ArraySize(
+            this=nonnull_values.copy()
+        )
+        nulls = self.func(
+            "ARRAY_SLICE", self.func("ARRAY_SORT", all_values), exp.Literal.number(1), null_count
+        )
+        nonnull = self.func(
+            "ARRAY_REVERSE_SORT" if ordered.args.get("desc") else "ARRAY_SORT", nonnull_values
+        )
+        parts = (nulls, nonnull) if ordered.args.get("nulls_first") else (nonnull, nulls)
+        sql = self.func("ARRAY_CONCAT", *parts)
         if expression.args.get("null_on_empty"):
-            return self.func("NULLIF", aggregate, self.func("ARRAY"))
-
-        return aggregate
+            return self.func("NULLIF", sql, exp.array())
+        return sql
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         value = expression.this.unnest()
@@ -320,32 +289,6 @@ class DorisGenerator(MySQLGenerator):
                 nested = value.unnest()
                 if isinstance(nested, exp.Array):
                     self._array_cast_types(nested, element)
-
-    def array_sql(self, expression: exp.Array) -> str:
-        expressions = expression.expressions
-        if (
-            len(expressions) == 1
-            and isinstance(expressions[0], exp.Query)
-            and not expression.args.get("value_constructor")
-        ):
-            self.unsupported("Doris does not support ARRAY subquery constructors")
-        element_type = expression.args.get("element_type")
-        if element_type:
-            array = expression.copy()
-            array.set("element_type", None)
-            array.set(
-                "expressions",
-                [self._coerce_array_input(value, element_type) for value in expressions],
-            )
-            return super().cast_sql(
-                exp.cast(
-                    array,
-                    exp.DataType(
-                        this=exp.DType.ARRAY, expressions=[element_type.copy()], nested=True
-                    ),
-                )
-            )
-        return self.func("ARRAY", *expressions)
 
     def _coerce_array_input(self, expression: exp.Expr, dtype: exp.DataType) -> exp.Expr:
         literal = expression.unnest()
@@ -392,7 +335,7 @@ class DorisGenerator(MySQLGenerator):
 
     ARRAY_SIZE_NAME = "ARRAY_SIZE"
     LAST_DAY_SUPPORTS_DATE_PART = False
-    NULL_ORDERING_SUPPORTED = True
+    NULL_ORDERING_SUPPORTED: bool | None = True
     SUPPORTS_ALTER_COLUMN_NULLABILITY = False
     VARCHAR_REQUIRES_SIZE = False
     WITH_PROPERTIES_PREFIX = "PROPERTIES"
@@ -401,6 +344,7 @@ class DorisGenerator(MySQLGenerator):
 
     TYPE_MAPPING = {
         **MySQLGenerator.TYPE_MAPPING,
+        exp.DType.INT128: "LARGEINT",
         exp.DType.TEXT: "STRING",
         exp.DType.TIMESTAMP: "DATETIME",
         exp.DType.TIMESTAMPTZ: "DATETIME",
@@ -423,6 +367,7 @@ class DorisGenerator(MySQLGenerator):
         exp.ApproxDistinct: approx_count_distinct_sql,
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
+        exp.ArrayFilter: lambda self, e: self.func("ARRAY_FILTER", e.expression, e.this),
         exp.ArrayToString: rename_func("ARRAY_JOIN"),
         exp.ArrayUniqueAgg: rename_func("COLLECT_SET"),
         exp.CurrentDate: lambda self, _: self.func("CURRENT_DATE"),
@@ -950,6 +895,77 @@ class DorisGenerator(MySQLGenerator):
         "xor",
         "year",
     }
+
+    def filter_sql(self, expression: exp.Filter) -> str:
+        agg = expression.this
+        arg = agg.this
+        count_star = isinstance(agg, exp.Count) and (arg is None or arg == exp.Star())
+        if isinstance(arg, exp.Distinct) and len(arg.expressions) == 1:
+            arg = arg.expressions[0]
+        if isinstance(arg, exp.Paren):
+            arg = arg.unnest()
+
+        if (
+            not isinstance(agg, (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max, exp.AnyValue))
+            or (isinstance(expression.parent, exp.Window) and expression.arg_key == "this")
+            or agg.expressions
+            or isinstance(arg, (exp.Distinct, exp.Order, exp.Limit, exp.HavingMax, exp.Tuple))
+            or (not count_star and find_in_scope(agg, exp.Star))
+        ):
+            self.unsupported("Cannot rewrite this aggregate FILTER for Doris")
+            return super().filter_sql(expression)
+
+        expression = expression.copy()
+        if count_star:
+            # Rewrite COUNT(*) as COUNT(1) to avoid generating COUNT_IF, which Doris lacks.
+            expression.this.set("this", exp.Literal.number(1))
+        return no_filter_sql(self, expression)
+
+    def array_sql(self, expression: exp.Array) -> str:
+        args = expression.expressions
+        has_single_query_arg = len(args) == 1 and isinstance(args[0], (exp.Query, exp.Values))
+        if has_single_query_arg and not expression.args.get("value_constructor"):
+            self.unsupported("Doris does not support ARRAY constructors from a query")
+        element_type = expression.args.get("element_type")
+        if element_type:
+            array = expression.copy()
+            array.set("element_type", None)
+            array.set(
+                "expressions", [self._coerce_array_input(value, element_type) for value in args]
+            )
+            return super().cast_sql(
+                exp.cast(
+                    array,
+                    exp.DataType(
+                        this=exp.DType.ARRAY, expressions=[element_type.copy()], nested=True
+                    ),
+                )
+            )
+        return self.func("ARRAY", *args)
+
+    def arrayagg_sql(self, expression: exp.ArrayAgg) -> str:
+        ordered = self._ordered_arrayagg_sql(expression)
+        if ordered is not None:
+            return ordered
+        name = "COLLECT_LIST" if expression.args.get("nulls_excluded") else "ARRAY_AGG"
+        sql = self.func(name, expression.this)
+        if isinstance(expression.this, exp.Order) or isinstance(
+            expression.parent, (exp.Filter, exp.WithinGroup)
+        ):
+            self.unsupported(f"Doris does not support aggregate ORDER BY or FILTER on {name}")
+            return sql
+        if expression.args.get("null_on_empty") and not (
+            isinstance(expression.parent, exp.Window) and expression.arg_key == "this"
+        ):
+            return self.func("NULLIF", sql, exp.array())
+        return sql
+
+    def window_sql(self, expression: exp.Window) -> str:
+        sql = super().window_sql(expression)
+        agg = expression.this
+        if isinstance(agg, exp.ArrayAgg) and agg.args.get("null_on_empty"):
+            return self.func("NULLIF", sql, exp.array())
+        return sql
 
     def uniquekeyproperty_sql(
         self, expression: exp.UniqueKeyProperty, prefix: str = "UNIQUE KEY"

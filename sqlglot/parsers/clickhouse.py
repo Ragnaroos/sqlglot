@@ -6,6 +6,7 @@ from collections import deque
 
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
+    build_array_lambda_func,
     build_date_delta,
     build_formatted_time,
     build_json_extract_path,
@@ -87,20 +88,6 @@ def _build_split(exp_class: Type[E]) -> t.Callable[[list], E]:
     return lambda args: exp_class(
         this=seq_get(args, 1), expression=seq_get(args, 0), limit=seq_get(args, 2)
     )
-
-
-def _build_array_lambda_func(
-    exp_class: Type[E], name: str
-) -> t.Callable[[list], E | exp.Anonymous]:
-    def _builder(args: list) -> E | exp.Anonymous:
-        # Other dialects can't express arrayMap((x, y) -> x + y, arr1, arr2), which
-        # iterates over multiple arrays at once, so we keep it as an anonymous function
-        if len(args) > 2:
-            return exp.Anonymous(this=name, expressions=args)
-
-        return exp_class(this=seq_get(args, 1), expression=seq_get(args, 0))
-
-    return _builder
 
 
 # Skip the 'week' unit since ClickHouse's toStartOfWeek
@@ -303,8 +290,8 @@ class ClickHouseParser(parser.Parser):
         "ARRAYREVERSESORT": _build_array_sort("arrayReverseSort", asc=False),
         "ARRAYSLICE": exp.ArraySlice.from_arg_list,
         "ARRAYSORT": _build_array_sort("arraySort", asc=True),
-        "ARRAYFILTER": _build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
-        "ARRAYMAP": _build_array_lambda_func(exp.Transform, "arrayMap"),
+        "ARRAYFILTER": build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
+        "ARRAYMAP": build_array_lambda_func(exp.Transform, "arrayMap"),
         "CURRENTDATABASE": exp.CurrentDatabase.from_arg_list,
         "CURRENTSCHEMAS": exp.CurrentSchemas.from_arg_list,
         "COUNTIF": _build_count_if,
@@ -346,7 +333,9 @@ class ClickHouseParser(parser.Parser):
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMP_ADD": build_date_delta(exp.TimestampAdd, default_unit=None),
         "TIMESTAMPADD": build_date_delta(exp.TimestampAdd, default_unit=None),
-        "TODAYOFWEEK": _build_without_extra_args(exp.DayOfWeekIso, "toDayOfWeek"),
+        **dict.fromkeys(
+            ("TODAYOFWEEK", "DAYOFWEEK"), _build_without_extra_args(exp.DayOfWeekIso, "toDayOfWeek")
+        ),
         "TOISOWEEK": _build_without_extra_args(exp.WeekOfYear, "toISOWeek"),
         "TOISOYEAR": _build_without_extra_args(exp.YearOfWeekIso, "toISOYear"),
         "TOMONDAY": _build_timestamp_trunc("WEEK"),
@@ -582,7 +571,7 @@ class ClickHouseParser(parser.Parser):
 
         return dtype
 
-    def _parse_extract(self) -> exp.Extract | exp.Anonymous:
+    def _parse_extract(self) -> exp.Expr:
         index = self._index
         this = self._parse_bitwise()
         if self._match(TokenType.FROM):
@@ -736,6 +725,9 @@ class ClickHouseParser(parser.Parser):
         side = self._prev if self._match_set(self.JOIN_SIDES) else None
         kind = self._prev if self._match_set(self.JOIN_KINDS) else None
 
+        if kind and kind.token_type == TokenType.ARRAY:
+            return method, side or kind_pre, kind
+
         return method, side or kind, kind_pre or kind
 
     def _parse_join(
@@ -747,16 +739,9 @@ class ClickHouseParser(parser.Parser):
         join = super()._parse_join(
             skip_join_token=skip_join_token, parse_bracket=True, alias_tokens=alias_tokens
         )
-        if join:
-            if join.method == "GLOBAL":
-                join.set("method", None)
-                join.set("global_", "GLOBAL")
-
-            # tbl ARRAY JOIN arr <-- this should be a `Column` reference, not a `Table`
-            # https://clickhouse.com/docs/en/sql-reference/statements/select/array-join
-            if join.kind == "ARRAY":
-                for table in join.find_all(exp.Table):
-                    table.replace(table.to_column())
+        if join and join.method == "GLOBAL":
+            join.set("method", None)
+            join.set("global_", "GLOBAL")
 
         return join
 
@@ -989,7 +974,7 @@ class ClickHouseParser(parser.Parser):
         self._match(TokenType.EQ)
         if self._match(TokenType.CURRENT_USER):
             return exp.DefinerProperty(this=exp.Var(this=self._prev.text.upper()))
-        return exp.DefinerProperty(this=self._parse_string())
+        return exp.DefinerProperty(this=self._parse_string() or self._parse_id_var())
 
     def _parse_projection_def(self) -> exp.ProjectionDef | None:
         if not self._match(TokenType.PROJECTION):

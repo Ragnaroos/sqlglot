@@ -319,6 +319,9 @@ class PostgresParser(parser.Parser):
         ),
         "JSONB_EXISTS": lambda self: self._parse_jsonb_exists(),
         "JSON_VALUE": lambda self: self._parse_json_value(json_path=False),
+        "STRING_AGG": lambda self: self._parse_string_agg().set_kwargs(
+            {"null_separator_is_empty": True}
+        ),
     }
 
     BITWISE = {
@@ -345,6 +348,7 @@ class PostgresParser(parser.Parser):
 
     UNARY_PARSERS = {
         **parser.Parser.UNARY_PARSERS,
+        TokenType.PLUS: lambda self: self.expression(exp.Pos(this=self._parse_unary())),
         TokenType.AT_SIGN: lambda self: self.expression(exp.Abs(this=self._parse_term())),
         # The `~` token is remapped from TILDE to RLIKE in Postgres due to the binary REGEXP LIKE operator
         TokenType.RLIKE: lambda self: self.expression(exp.BitwiseNot(this=self._parse_unary())),
@@ -480,9 +484,17 @@ class PostgresParser(parser.Parser):
         if part and part.is_string and exp.SAFE_IDENTIFIER_RE.fullmatch(part.name):
             part = exp.var(part.name.upper())
 
-        return self.expression(
-            exp.Extract(this=part, expression=self._parse_assignment(), date_part=True)
-        )
+        extract = self._build_extract(part, self._parse_assignment())
+        extract.set("date_part", True)
+        return extract
+
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        extract = super()._build_extract(part, value)
+        if isinstance(part, (exp.Var, exp.Literal)) and part.name.upper() in ("DOW", "DOY"):
+            extract.set("uses_session_timezone", True)
+            if part.name.upper() == "DOW":
+                extract.set("zero_based_dow", True)
+        return extract
 
     def _parse_convert(self, strict: bool, safe: bool | None = None) -> exp.Expr | None:
         args = self._parse_csv(self._parse_assignment)
