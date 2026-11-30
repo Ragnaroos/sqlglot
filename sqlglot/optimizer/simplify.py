@@ -660,7 +660,7 @@ class Simplifier:
         exp.GTE: exp.LTE,
     }
 
-    NONDETERMINISTIC: t.ClassVar = (exp.Rand, exp.Randn)
+    NONDETERMINISTIC: t.ClassVar = exp.NONDETERMINISTIC_FUNCTIONS
     AND_OR: t.ClassVar = (exp.And, exp.Or)
 
     INVERSE_DATE_OPS: t.ClassVar[dict[type[exp.Expr], type[exp.Expr]]] = {
@@ -1055,6 +1055,10 @@ class Simplifier:
                     l, r = datetimes
                 else:
                     return None
+
+                if same_direction and left.__class__ is not right.__class__ and l == r:
+                    preferred = (exp.LTE, exp.GTE) if or_ else (exp.LT, exp.GT)
+                    return left if isinstance(left, preferred) else right
 
                 false = (
                     exp.false()

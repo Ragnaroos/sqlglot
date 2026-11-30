@@ -421,6 +421,9 @@ class Parser:
             this=seq_get(args, 0),
             to=exp.DataType(this=exp.DType.TEXT),
         ),
+        **dict.fromkeys(
+            exp.DayOfWeek.sql_names(), lambda args: exp.DayOfWeek(this=seq_get(args, 0))
+        ),
         "GENERATE_DATE_ARRAY": lambda args: exp.GenerateDateArray(
             start=seq_get(args, 0),
             end=seq_get(args, 1),
@@ -1590,6 +1593,8 @@ class Parser:
 
     KEY_VALUE_DEFINITIONS: t.ClassVar = (exp.Alias, exp.EQ, exp.PropertyEQ, exp.Slice)
 
+    EXTRACT_FUNCTIONS: t.ClassVar[dict[str, t.Callable[[list], exp.Expr]]] = {}
+
     FUNCTION_PARSERS: t.ClassVar[dict[str, t.Callable]] = {
         **{
             name: lambda self: self._parse_distinct_arg_function(exp.ArgMax)
@@ -1917,6 +1922,9 @@ class Parser:
     # Whether string aliases are supported `SELECT COUNT(*) 'count'`
     STRING_ALIASES: t.ClassVar = False
 
+    # Set this when the source default differs from GroupConcat's implicit comma.
+    STRING_AGG_DEFAULT_SEPARATOR: t.ClassVar[str | None] = None
+
     # Whether query modifiers such as LIMIT are attached to the UNION node (vs its right operand)
     MODIFIERS_ATTACHED_TO_SET_OP: t.ClassVar = True
     SET_OP_MODIFIERS: t.ClassVar = {"order", "limit", "offset", "sort", "distribute", "cluster"}
@@ -1943,6 +1951,8 @@ class Parser:
 
     # Whether TABLE name can be used as shorthand for SELECT * FROM name.
     SUPPORTS_TABLE_QUERY: t.ClassVar = False
+
+    SUPPORTS_GROUP_BY_AUTO: t.ClassVar = False
 
     # Whether field names can be digit-prefixed, e.g. data.144A_FLAG or data.144 (BigQuery)
     SUPPORTS_DIGIT_PREFIXED_FIELD_NAMES: t.ClassVar = False
@@ -4882,6 +4892,18 @@ class Parser:
 
         return self._parse_wrapped_csv(_parse_column_as_identifier, optional=True)
 
+    def _parse_array_join_expression(
+        self, alias_tokens: t.Collection[TokenType] | None
+    ) -> exp.Expr | None:
+        this = self._parse_assignment()
+        if this is None:
+            self.raise_error("Expected expression in ARRAY JOIN")
+
+        alias = self._parse_table_alias(alias_tokens)
+        if alias:
+            return self.expression(exp.Alias(this=this, alias=alias.this), comments=alias.comments)
+        return this
+
     def _parse_join(
         self,
         skip_join_token: bool = False,
@@ -4916,13 +4938,16 @@ class Parser:
         if not skip_join_token and not join and not outer_apply and not cross_apply:
             return None
 
-        kwargs: dict[str, t.Any] = {
-            "this": self._parse_table(parse_bracket=parse_bracket, alias_tokens=alias_tokens)
-        }
-        if kind and kind.token_type == TokenType.ARRAY and self._match(TokenType.COMMA):
-            kwargs["expressions"] = self._parse_csv(
-                lambda: self._parse_table(parse_bracket=parse_bracket, alias_tokens=alias_tokens)
-            )
+        if kind and kind.token_type == TokenType.ARRAY:
+            expressions = self._parse_csv(lambda: self._parse_array_join_expression(alias_tokens))
+            kwargs: dict[str, t.Any] = {
+                "this": seq_get(expressions, 0),
+                "expressions": expressions[1:],
+            }
+        else:
+            kwargs = {
+                "this": self._parse_table(parse_bracket=parse_bracket, alias_tokens=alias_tokens)
+            }
 
         if method:
             kwargs["method"] = method.text.upper()
@@ -5839,15 +5864,7 @@ class Parser:
             if self._match_set(self.QUERY_MODIFIER_TOKENS, advance=False):
                 break
 
-            elements["expressions"].extend(
-                self._parse_csv(
-                    lambda: (
-                        self._parse_grouping_sets()
-                        or self._parse_cube_or_rollup()
-                        or self._parse_disjunction()
-                    )
-                )
-            )
+            elements["expressions"].extend(self._parse_csv(self._parse_grouping_element))
 
             before_with_index = self._index
 
@@ -5868,6 +5885,14 @@ class Parser:
                 break
 
         return self.expression(exp.Group(**elements), comments=comments)  # type: ignore
+
+    def _parse_grouping_element(self) -> exp.Expr | None:
+        if self.SUPPORTS_GROUP_BY_AUTO and self._match_text_seq("AUTO"):
+            return self.expression(exp.Var(this="AUTO"))
+
+        return (
+            self._parse_grouping_sets() or self._parse_cube_or_rollup() or self._parse_disjunction()
+        )
 
     def _parse_cube_or_rollup(self, with_prefix: bool = False) -> exp.Cube | exp.Rollup | None:
         if self._match(TokenType.CUBE):
@@ -8564,16 +8589,22 @@ class Parser:
             )
         )
 
-    def _parse_extract(self) -> exp.Extract | exp.Anonymous:
+    def _parse_extract(self) -> exp.Expr:
         this = self._parse_function() or self._parse_var_or_string(upper=True)
 
-        if self._match(TokenType.FROM):
-            return self.expression(exp.Extract(this=this, expression=self._parse_bitwise()))
-
-        if not self._match(TokenType.COMMA):
+        if not self._match_set((TokenType.FROM, TokenType.COMMA)):
             self.raise_error("Expected FROM or comma after EXTRACT", self._prev)
 
-        return self.expression(exp.Extract(this=this, expression=self._parse_bitwise()))
+        expression = self._parse_bitwise()
+        if expression and isinstance(this, (exp.Var, exp.Literal)):
+            func = self.EXTRACT_FUNCTIONS.get(this.name.upper())
+            if func:
+                return self.expression(func([expression]), comments=this.pop_comments())
+
+        return self._build_extract(this, expression)
+
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        return self.expression(exp.Extract(this=part, expression=value))
 
     def _parse_table_argument(self, table_token: Token | None = None) -> exp.Expr | None:
         if table_token is None and self._match(TokenType.TABLE):
@@ -8703,6 +8734,9 @@ class Parser:
             self._match(TokenType.ALL)
             args = self._parse_csv(self._parse_disjunction)  # type: ignore
 
+        if len(args) == 1 and self.STRING_AGG_DEFAULT_SEPARATOR is not None:
+            args.append(exp.Literal.string(self.STRING_AGG_DEFAULT_SEPARATOR))
+
         if self._match_text_seq("ON", "OVERFLOW"):
             # trino: LISTAGG(expression [, separator] [ON OVERFLOW overflow_behavior])
             if self._match_text_seq("ERROR"):
@@ -8732,6 +8766,7 @@ class Parser:
         # Checks if we can parse an order clause: WITHIN GROUP (ORDER BY <order_by_expression_list> [ASC | DESC]).
         # This is done "manually", instead of letting _parse_window parse it into an exp.WithinGroup node, so that
         # the STRING_AGG call is parsed like in MySQL / SQLite and can thus be transpiled more easily to them.
+        comments = self._prev_comments
         if not self._match_text_seq("WITHIN", "GROUP"):
             self._retreat(index)
             return self.validate_expression(exp.GroupConcat.from_arg_list(args), args)
@@ -8744,7 +8779,8 @@ class Parser:
                 this=self._parse_order(this=seq_get(args, 0)),
                 separator=seq_get(args, 1),
                 on_overflow=on_overflow,
-            )
+            ),
+            comments=comments,
         )
 
     def _parse_convert(self, strict: bool, safe: bool | None = None) -> exp.Expr | None:

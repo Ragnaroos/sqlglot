@@ -7,6 +7,7 @@ import string
 import typing as t
 import sys
 from collections.abc import Iterable, MutableSequence
+from decimal import Decimal
 from enum import Enum, auto
 from functools import reduce
 from builtins import type as Type
@@ -1411,7 +1412,10 @@ class Dialect(metaclass=_Dialect):
         ]
 
     def int_literal_type(self, expression: exp.Literal) -> exp.DataType | exp.DType:
-        value = int(expression.to_py())
+        return self.integer_type_for_value(int(expression.to_py()))
+
+    def integer_type_for_value(self, value: int | Decimal) -> exp.DType:
+        """Return the type of an integer literal with the given value."""
         for bound, int_type in self.INT_LITERAL_TYPES:
             if bound is None or value <= bound:
                 return int_type
@@ -1916,6 +1920,21 @@ def months_between_sql(self: Generator, expression: exp.MonthsBetween) -> str:
     return self.sql(result)
 
 
+def build_array_lambda_func(
+    exp_class: Type[E], name: str, *, supports_mask: bool = False
+) -> t.Callable[[list[exp.Expr]], E | exp.Anonymous]:
+    def _builder(args: list[exp.Expr]) -> E | exp.Anonymous:
+        predicate = seq_get(args, 0)
+        is_mask = supports_mask and not isinstance(predicate, exp.Lambda)
+        if is_mask or len(args) > 2:
+            # The shared expression represents a lambda over a single array.
+            return exp.Anonymous(this=name, expressions=args)
+
+        return exp_class(this=seq_get(args, 1), expression=predicate)
+
+    return _builder
+
+
 def build_formatted_time(
     exp_class: Type[E], dialect_override: str | None = None, default: bool | str | None = None
 ) -> t.Callable[[BuilderArgs, Dialect], E]:
@@ -2105,6 +2124,10 @@ def timestrtotime_sql(
             )
 
     return self.sql(exp.cast(expression.this, datatype, dialect=self.dialect))
+
+
+def build_dayofweek_zero_based(args: BuilderArgs) -> exp.DayOfWeek:
+    return exp.DayOfWeek(this=seq_get(args, 0), zero_based=True)
 
 
 def datestrtodate_sql(self: Generator, expression: exp.DateStrToDate) -> str:
@@ -2422,10 +2445,10 @@ def ts_or_ds_add_cast(expression: exp.TsOrDsAdd) -> exp.TsOrDsAdd:
 
 
 def remove_ts_or_ds_to_date(
-    to_sql: t.Callable[[Generator, exp.Expr], str] | None = None,
+    to_sql: t.Callable[[Generator, F], str] | None = None,
     args: tuple[str, ...] = ("this",),
-) -> t.Callable[[Generator, exp.Func], str]:
-    def func(self: Generator, expression: exp.Func) -> str:
+) -> t.Callable[[Generator, F], str]:
+    def func(self: Generator, expression: F) -> str:
         for arg_key in args:
             arg = expression.args.get(arg_key)
             if isinstance(arg, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not arg.args.get(
