@@ -848,6 +848,18 @@ class DorisGenerator(MySQLGenerator):
         has_single_query_arg = len(args) == 1 and isinstance(args[0], (exp.Query, exp.Values))
         if has_single_query_arg and not expression.args.get("value_constructor"):
             self.unsupported("Doris does not support ARRAY constructors from a query")
+        element_type = expression.args.get("element_type")
+        if element_type:
+            array = expression.copy()
+            array.set("element_type", None)
+            return super().cast_sql(
+                exp.cast(
+                    array,
+                    exp.DataType(
+                        this=exp.DType.ARRAY, expressions=[element_type.copy()], nested=True
+                    ),
+                )
+            )
         return self.func("ARRAY", *args)
 
     def arrayagg_sql(self, expression: exp.ArrayAgg) -> str:
