@@ -3,7 +3,11 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA, annotate_int_as_double
+from sqlglot.typing import (
+    EXPRESSION_METADATA,
+    annotate_int_as_double,
+    annotate_signed_integer_literal,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -140,6 +144,8 @@ EXPRESSION_METADATA = {
     },
     exp.Add: {"annotator": _annotate_add_sub},
     exp.Sub: {"annotator": _annotate_add_sub},
+    exp.Literal: {"annotator": annotate_signed_integer_literal},
+    exp.Neg: {"annotator": annotate_signed_integer_literal},
     exp.AtTimeZone: {"annotator": _annotate_at_time_zone},
     exp.DateBin: {"annotator": lambda self, e: self._annotate_by_args(e, "expression")},
     exp.DateTrunc: {"annotator": _annotate_date_trunc},

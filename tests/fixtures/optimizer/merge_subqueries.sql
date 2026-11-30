@@ -449,6 +449,12 @@ FROM
   t1;
 WITH t1 AS (SELECT x.a AS a, x.b AS b, ROW_NUMBER() OVER (PARTITION BY x.a ORDER BY x.a) AS row_num FROM x AS x) SELECT SUM(t1.row_num) AS total_rows FROM t1 AS t1;
 
+# title: GROUP BY AUTO uses the projected window result as a grouping key
+# dialect: trino
+# execute: false
+SELECT q.rn, COUNT(*) AS n FROM (SELECT ROW_NUMBER() OVER (ORDER BY a) AS rn FROM x) AS q GROUP BY AUTO;
+SELECT q.rn AS rn, COUNT(*) AS n FROM (SELECT ROW_NUMBER() OVER (ORDER BY x.a) AS rn FROM x AS x) AS q GROUP BY AUTO;
+
 # title: Test prevent merging of window if in group by
 with t1 as (
   SELECT
@@ -869,3 +875,44 @@ SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS
 # dialect: duckdb
 WITH p AS (SELECT x.a FROM x POSITIONAL JOIN y) SELECT s.a FROM (SELECT x.a FROM x) AS s CROSS JOIN p;
 WITH p AS (SELECT x.a AS a FROM x AS x POSITIONAL JOIN y AS y) SELECT x.a AS a FROM x AS x CROSS JOIN p AS p;
+
+# title: Both references use the same random value, including inside arithmetic
+SELECT s.r - s.r AS delta FROM (SELECT a + RAND() AS r FROM x) AS s;
+SELECT s.r - s.r AS delta FROM (SELECT x.a + RAND() AS r FROM x AS x) AS s;
+
+# title: Both references to a CTE's UUID use the same value
+WITH s AS (SELECT UUID() AS id FROM x) SELECT s.id = s.id AS same FROM s;
+WITH s AS (SELECT UUID() AS id FROM x AS x) SELECT s.id = s.id AS same FROM s AS s;
+
+# title: A volatile projection used once per row can still merge
+SELECT s.a, s.r IS NULL AS missing FROM (SELECT a, RAND() AS r FROM x) AS s WHERE s.a > 1;
+SELECT x.a AS a, RAND() IS NULL AS missing FROM x AS x WHERE x.a > 1;
+
+# title: A join repeats the projected value for each matching row
+# dialect: duckdb
+SELECT COUNT(DISTINCT s.r) AS draws FROM (SELECT RANDOM() AS r FROM RANGE(1)) AS s CROSS JOIN y;
+SELECT COUNT(DISTINCT s.r) AS draws FROM (SELECT RANDOM() AS r FROM RANGE(0, 1) AS _0) AS s CROSS JOIN y AS y;
+
+# title: A parenthesized join repeats a CTE's random value
+# dialect: duckdb
+WITH s AS (SELECT RANDOM() AS r FROM RANGE(1)) SELECT COUNT(DISTINCT s.r) AS draws FROM (s CROSS JOIN y);
+WITH s AS (SELECT RANDOM() AS r FROM RANGE(0, 1) AS _0) SELECT COUNT(DISTINCT s.r) AS draws FROM (s CROSS JOIN y AS y);
+
+# title: A lateral view repeats the random value for each exploded element
+# dialect: spark
+WITH s AS (SELECT RAND() AS r FROM RANGE(1)) SELECT COUNT(DISTINCT s.r) AS draws FROM s LATERAL VIEW EXPLODE(ARRAY(1, 2, 3)) e AS i;
+WITH s AS (SELECT RAND() AS r FROM RANGE(1) AS _0) SELECT COUNT(DISTINCT s.r) AS draws FROM s AS s LATERAL VIEW EXPLODE(ARRAY(1, 2, 3)) e AS i;
+
+# title: A join inside a scalar subquery still allows the outer random projection to merge
+# dialect: duckdb
+SELECT s.r IS NULL AS missing, (SELECT COUNT(*) FROM y AS a CROSS JOIN y AS b) AS n FROM (SELECT RANDOM() AS r FROM RANGE(1)) AS s;
+SELECT RANDOM() IS NULL AS missing, (SELECT COUNT(*) AS _col_0 FROM y AS a CROSS JOIN y AS b) AS n FROM RANGE(0, 1) AS _0;
+
+# title: A set-returning projection repeats the value for each emitted row
+# dialect: duckdb
+SELECT COUNT(DISTINCT t.r) AS draws FROM (SELECT s.r, UNNEST([1, 2]) AS n FROM (SELECT RANDOM() AS r FROM RANGE(1)) AS s) AS t;
+SELECT COUNT(DISTINCT t.r) AS draws FROM (SELECT s.r AS r, UNNEST([1, 2]) AS n FROM (SELECT RANDOM() AS r FROM RANGE(0, 1) AS _0) AS s) AS t;
+
+# title: A correlated subquery reads the value from the outer row
+SELECT (SELECT COUNT(DISTINCT s.r + y.b * 0) FROM y) AS draws FROM (SELECT RAND() AS r FROM x) AS s;
+SELECT (SELECT COUNT(DISTINCT s.r + y.b * 0) AS _col_0 FROM y AS y) AS draws FROM (SELECT RAND() AS r FROM x AS x) AS s;
