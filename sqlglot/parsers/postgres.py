@@ -591,6 +591,18 @@ class PostgresParser(parser.Parser):
                 isinstance(index, exp.Slice) for index in bracket.expressions
             ):
                 bracket.set("negative_index", False)
+                if len(bracket.expressions) == 1:
+                    index = bracket.expressions[0].unnest()
+                    if isinstance(index, exp.Cast):
+                        dtype = index.to
+                    elif isinstance(index, exp.Null):
+                        dtype = exp.DataType.build(exp.DType.UNKNOWN)
+                    elif isinstance(index, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)):
+                        dtype = _array_element_type([index.left, index.right])
+                    else:
+                        dtype = _array_element_type([index])
+                    if dtype:
+                        bracket.set("index_input_type", dtype.copy())
             bracket = bracket.this
         return expression
 
