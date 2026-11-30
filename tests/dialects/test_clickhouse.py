@@ -8,7 +8,7 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 from tests.dialects.test_dialect import Validator
-from sqlglot.errors import ErrorLevel, ParseError
+from sqlglot.errors import ErrorLevel, ParseError, UnsupportedError
 
 
 class TestClickhouse(Validator):
@@ -20,11 +20,16 @@ class TestClickhouse(Validator):
                 with self.subTest(sql=sql, error_level=error_level), self.assertRaises(ParseError):
                     self.parse_one(sql, error_level=error_level)
 
-    def test_clickhouse(self):
-        self.validate_identity(
+    def test_nested_json_select(self):
+        query = self.validate_identity(
             "SELECT col.^nested, t.col2.^nested, t.col3.^nested.twice FROM t"
-        ).selects[0].assert_is(exp.NestedJSONSelect)
+        )
+        nested = query.selects[0].assert_is(exp.NestedJSONSelect)
+        self.assertEqual(str(nested), "col.^nested")
+        with self.assertRaises(UnsupportedError):
+            nested.sql("postgres", unsupported_level=ErrorLevel.RAISE)
 
+    def test_clickhouse(self):
         self.validate_identity(
             "cast(notEmpty(report_task_id)?report_task_id:'-1' AS text)",
             "CAST(CASE WHEN notEmpty(report_task_id) THEN report_task_id ELSE '-1' END AS String)",
@@ -185,6 +190,7 @@ class TestClickhouse(Validator):
             "toDayOfWeek(x)",
             read={
                 "": "DAYOFWEEK_ISO(x)",
+                "clickhouse": "DAYOFWEEK(x)",
                 "duckdb": "ISODOW(x)",
                 "snowflake": "DAYOFWEEKISO(x)",
             },
@@ -207,7 +213,17 @@ class TestClickhouse(Validator):
             },
             write={"duckdb": "EXTRACT(ISOYEAR FROM x)", "snowflake": "YEAROFWEEKISO(x)"},
         )
-        self.validate_identity("toDayOfWeek(x, 3)")
+        self.validate_all(
+            "toDayOfWeek(x, 2)",
+            read={"duckdb": "EXTRACT(DOW FROM x)", "clickhouse": "DAYOFWEEK(x, 2)"},
+        )
+        self.validate_all(
+            "toDayOfWeek(x, 3)",
+            read={"bigquery": "EXTRACT(DAYOFWEEK FROM x)", "clickhouse": "DAYOFWEEK(x, 3)"},
+        )
+        self.validate_identity("DAYOFWEEK(x, 0)", "toDayOfWeek(x, 0)")
+        self.validate_identity("DAYOFWEEK(x, 1, 'UTC')", "toDayOfWeek(x, 1, 'UTC')")
+        self.validate_transpile("DAYOFWEEK(x)", "ISODOW(x)", "duckdb")
         self.validate_identity("toISOWeek(x, 'UTC')")
         self.validate_identity("toISOYear(x, 'UTC')")
         self.validate_identity("SELECT * FROM foo WHERE x GLOBAL IN (SELECT * FROM bar)")
@@ -2200,6 +2216,16 @@ LIFETIME(MIN 0 MAX 0)""",
         self.validate_identity(
             "SELECT * FROM arrays_test ARRAY JOIN [1, 2, 3] AS arr_external1, ['a', 'b', 'c'] AS arr_external2, splitByString(',', 'asd,qwerty,zxc') AS arr_external3"
         )
+        self.validate_identity(
+            "CREATE MATERIALIZED VIEW mv TO dst AS SELECT x FROM t "
+            "ARRAY JOIN (JSONExtractKeysAndValuesRaw(s)).2 AS x"
+        ).assert_is(exp.Create)
+        self.validate_identity("SELECT x FROM t ARRAY JOIN JSONExtractKeysAndValuesRaw(s).2 AS x")
+        self.validate_identity("SELECT x, y FROM t LEFT ARRAY JOIN tup.2 AS x, arr[1] AS y")
+        self.validate_identity(
+            "SELECT x, y FROM t INNER ARRAY JOIN (identity(arr))[1] AS x, identity(tup).a AS y"
+        )
+        self.validate_identity("SELECT x FROM t ARRAY JOIN arr ARRAY JOIN arr AS x")
 
     def test_traverse_scope(self):
         sql = "SELECT * FROM t FINAL"
@@ -2405,6 +2431,9 @@ LIFETIME(MIN 0 MAX 0)""",
 
     def test_sql_security(self):
         stmts = [
+            "CREATE VIEW v (a Int32) DEFINER=default SQL SECURITY DEFINER AS SELECT 1 AS a",
+            "CREATE VIEW v DEFINER=alice SQL SECURITY DEFINER AS SELECT 1",
+            'CREATE VIEW v DEFINER="Alice-Smith" SQL SECURITY DEFINER AS SELECT 1',
             "CREATE VIEW v DEFINER='alice' SQL SECURITY DEFINER AS SELECT 1",
             "CREATE VIEW v SQL SECURITY DEFINER DEFINER='alice' AS SELECT 1",
             "CREATE VIEW v SQL SECURITY DEFINER DEFINER=CURRENT_USER AS SELECT 1",
@@ -2418,7 +2447,7 @@ LIFETIME(MIN 0 MAX 0)""",
         ]
         for stmt in stmts:
             with self.subTest(stmt):
-                self.validate_identity(stmt)
+                self.assertIsInstance(self.validate_identity(stmt), (exp.Create, exp.Alter))
 
     def test_refreshable_materialized_view(self):
         statements = [

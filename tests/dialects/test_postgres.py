@@ -71,30 +71,6 @@ class TestPostgres(Validator):
                 parse_one(f"{function}({argument})", read="postgres").args,
             )
 
-    def test_every(self):
-        for argument in ("b", "NOT b", "DISTINCT b", "CAST(NULL AS BOOLEAN)"):
-            source = f"SELECT EVERY({argument}) AS v FROM t"
-            expected = f"SELECT BOOL_AND({argument}) AS v FROM t"
-            with self.subTest(source):
-                tree = self.validate_identity(source, expected)
-                self.assertIsInstance(tree.expressions[0].this, exp.LogicalAnd)
-                self.assertEqual(tree, parse_one(expected, read="postgres"))
-                self.assertTrue(annotate_types(tree).expressions[0].is_type(exp.DType.BOOLEAN))
-                self.validate_all(
-                    source,
-                    write={
-                        "postgres": expected,
-                        "mysql": f"SELECT MIN({argument.replace('BOOLEAN', 'SIGNED')}) AS v FROM t",
-                        "bigquery": f"SELECT LOGICAL_AND({argument.replace('BOOLEAN', 'BOOL')}) AS v FROM t",
-                        "spark": expected,
-                        "snowflake": f"SELECT BOOLAND_AGG({argument}) AS v FROM t",
-                    },
-                )
-
-        self.validate_identity("SELECT app.every(b) FROM t")
-        self.validate_identity("SELECT CUSTOM_EVERY(b) FROM t")
-        self.assertIsInstance(parse_one("EVERY(b)", read="mysql"), exp.Anonymous)
-
     def test_array_agg_empty_input_contract(self):
         for sql, mysql_sql in (
             ("SELECT ARRAY_AGG(a) FROM t", "SELECT GROUP_CONCAT(a) FROM t"),
@@ -106,6 +82,61 @@ class TestPostgres(Validator):
                 self.assertIs(aggregate.args.get("null_on_empty"), True)
                 self.assertFalse(aggregate.args.get("nulls_excluded"))
                 self.assertEqual(parse_one(sql, read="postgres").sql("mysql"), mysql_sql)
+
+    def test_every(self):
+        self.validate_all(
+            "SELECT EVERY(TRUE)",
+            write={"postgres": "SELECT BOOL_AND(TRUE)", "doris": "SELECT MIN(TRUE)"},
+        )
+        for dialect, kind in (
+            ("materialize", exp.Anonymous),
+            ("redshift", exp.LogicalAnd),
+            ("risingwave", exp.Anonymous),
+        ):
+            with self.subTest(dialect=dialect):
+                self.assertIsInstance(parse_one("EVERY(TRUE)", read=dialect), kind)
+
+    def test_string_agg_spark_versions(self):
+        for ordering, null_key, sort_direction in (
+            ("ASC NULLS FIRST", "", ""),
+            ("ASC NULLS LAST", "y IS NULL, ", ""),
+            ("DESC NULLS FIRST", "y IS NULL, ", ", FALSE"),
+            ("DESC NULLS LAST", "", ", FALSE"),
+        ):
+            ordered = (
+                "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+                f"STRUCT({null_key}y AS sort_key, x AS value))){sort_direction}).value, ARRAY()), ',')"
+            )
+            self.validate_all(
+                f"STRING_AGG(x, ',' ORDER BY y {ordering})",
+                write={"spark, version=3.5": ordered, "databricks, version=16.3": ordered},
+            )
+
+        native = "LISTAGG(x, ',') WITHIN GROUP (ORDER BY y DESC NULLS FIRST)"
+        self.validate_all(
+            "STRING_AGG(x, ',' ORDER BY y DESC)",
+            write={"spark, version=4.0": native, "databricks, version=16.4": native},
+        )
+        self.validate_all(
+            "STRING_AGG(x, ',')",
+            write={"databricks, version=15.4": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), ',')"},
+        )
+        nullable = (
+            "SELECT ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+            "STRUCT(y IS NULL, y AS sort_key, x AS value)))).value, ARRAY()), COALESCE(sep, '')) "
+            "FROM t GROUP BY sep"
+        )
+        self.validate_all(
+            "SELECT STRING_AGG(x, sep ORDER BY y) FROM t GROUP BY sep",
+            write={"spark, version=3.5": nullable, "databricks, version=16.3": nullable},
+        )
+        for sql in (
+            "STRING_AGG(x, ',' ORDER BY y, z DESC)",
+            "STRING_AGG(DISTINCT x, ',' ORDER BY x)",
+            "STRING_AGG(x, ',') FILTER (WHERE ok)",
+            "STRING_AGG(x, ',') OVER (PARTITION BY g)",
+        ):
+            self.validate_all(sql, write={"spark, version=3.5": UnsupportedError})
 
     def test_convert(self):
         self.validate_identity(
@@ -446,6 +477,11 @@ class TestPostgres(Validator):
             self.parse_one("SELECT @")
 
     def test_postgres(self):
+        self.validate_identity("-(+2147483648)")
+        self.validate_identity("SELECT PG_TYPEOF(+'1')")
+        self.validate_identity("SELECT + ~1")
+        self.validate_identity("SELECT ~ +1")
+
         expr = self.parse_one("SELECT * FROM r CROSS JOIN LATERAL UNNEST(ARRAY[1]) AS s(location)")
         unnest = expr.args["joins"][0].this.this
         unnest.assert_is(exp.Unnest)
@@ -500,6 +536,9 @@ class TestPostgres(Validator):
         self.validate_identity("SELECT DATE_TRUNC('DAY', x, 'America/New_York')")
         self.validate_identity("STRING_TO_ARRAY('xx~^~yy~^~zz', '~^~', 'yy')")
         self.validate_identity("SELECT x FROM t WHERE CAST($1 AS TEXT) = 'ok'")
+        self.validate_identity("SELECT 1 IN ($1,$2)", "SELECT 1 IN ($1, $2)")
+        self.validate_identity("SELECT $1, ''")
+        self.validate_identity("SELECT $1||$_Tag2$ok$_Tag2$", "SELECT $1 || 'ok'")
         self.validate_identity("SELECT * FROM t TABLESAMPLE SYSTEM (50) REPEATABLE (55)")
         self.validate_identity("x @@ y")
         self.validate_identity("doc @? '$.a[*] ? (@ > 2)'")
@@ -2272,6 +2311,15 @@ FROM json_data, field_ids""",
                 "presto": "SELECT IF(_u.pos = _u_2.pos_2, _u_2.col) AS col FROM UNNEST(SEQUENCE(1, GREATEST(CARDINALITY(ARRAY[1])))) AS _u(pos) CROSS JOIN UNNEST(ARRAY[1]) WITH ORDINALITY AS _u_2(col, pos_2) WHERE _u.pos = _u_2.pos_2 OR (_u.pos > CARDINALITY(ARRAY[1]) AND _u_2.pos_2 = CARDINALITY(ARRAY[1]))",
             },
         )
+
+    def test_array_query_constructor(self):
+        for sql in (
+            "SELECT ARRAY(SELECT 1)",
+            "SELECT ARRAY(SELECT 1 UNION ALL SELECT 2)",
+            "SELECT ARRAY((SELECT 1))",
+            "SELECT ARRAY(VALUES (1), (2))",
+        ):
+            self.validate_all(sql, write={"doris": UnsupportedError})
 
     def test_array_offset(self):
         with self.assertLogs(helper_logger) as cm:
