@@ -534,6 +534,9 @@ class Generator:
     # Whether the JSON extraction operators expect a value of type JSON
     JSON_TYPE_REQUIRED_FOR_EXTRACTION = False
 
+    # Whether the .^ operator can select nested JSON objects
+    SUPPORTS_NESTED_JSON_SELECT = False
+
     # Whether bracketed keys like ["foo"] are supported in JSON paths
     JSON_PATH_BRACKETED_KEY_SUPPORTED = True
 
@@ -634,6 +637,9 @@ class Generator:
 
     # The function name of the exp.ArraySize expression
     ARRAY_SIZE_NAME: str = "ARRAY_LENGTH"
+
+    DAYOFWEEK_NAME = ""
+    DAYOFWEEK_ZERO_BASED = False
 
     # Override for sample variance; otherwise use the expression's function name.
     VARIANCE_NAME: str = ""
@@ -3955,6 +3961,19 @@ class Generator:
         order = f" OVER ({self.order_sql(order, flat=True)})" if order else ""
         return f"NEXT VALUE FOR {self.sql(expression, 'this')}{order}"
 
+    def dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        if bool(expression.args.get("zero_based")) == self.DAYOFWEEK_ZERO_BASED:
+            return self._native_dayofweek_sql(expression)
+
+        adjusted = expression + 1 if self.DAYOFWEEK_ZERO_BASED else expression - 1
+        adjusted.this.set("zero_based", self.DAYOFWEEK_ZERO_BASED)
+        # The outer DayOfWeek already emits the function's comments.
+        adjusted.this.pop_comments()
+        return self.sql(exp.paren(adjusted, copy=False))
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.func(self.DAYOFWEEK_NAME or self.function_name(expression), expression.this)
+
     def extract_date_part(self, part: exp.Expr) -> exp.Expr:
         mapping = self.dialect.EXTRACT_DATE_PART_MAPPING
         if self.NORMALIZE_EXTRACT_DATE_PARTS and part.name.upper() not in mapping:
@@ -4865,6 +4884,11 @@ class Generator:
 
     def dot_sql(self, expression: exp.Dot) -> str:
         return f"{self.sql(expression, 'this')}.{self.sql(expression, 'expression')}"
+
+    def nestedjsonselect_sql(self, expression: exp.NestedJSONSelect) -> str:
+        if not self.SUPPORTS_NESTED_JSON_SELECT and self.dialect != "":
+            self.unsupported("Selecting nested JSON objects with .^ is not supported")
+        return f"{self.sql(expression, 'this')}.^{self.sql(expression, 'expression')}"
 
     def eq_sql(self, expression: exp.EQ) -> str:
         return self.binary(expression, "=")
