@@ -6,6 +6,22 @@ from tests.dialects.test_dialect import Validator
 class TestDatabricks(Validator):
     dialect = "databricks"
 
+    def test_current_path(self):
+        query = self.validate_identity(
+            "SELECT CuRrEnT_PaTh, CURRENT_PATH()", "SELECT CURRENT_PATH, CURRENT_PATH"
+        )
+        for function in query.selects:
+            function.assert_is(exp.CurrentPath)
+        self.validate_all(
+            "SELECT `current_path`, t.`current_path` FROM (SELECT 42 AS `current_path`) AS t",
+            read={
+                "postgres": "SELECT current_path, t.current_path FROM (SELECT 42 AS current_path) AS t"
+            },
+            write={
+                "postgres": 'SELECT "current_path", t."current_path" FROM (SELECT 42 AS "current_path") AS t'
+            },
+        )
+
     def test_unnest(self):
         self.validate_all(
             "SELECT b.name, t.id FROM a CROSS JOIN LATERAL EXPLODE(a.ids) AS t(id) "
@@ -192,6 +208,17 @@ class TestDatabricks(Validator):
         self.validate_identity(
             "INSERT INTO target REPLACE USING (c1, c2) SELECT c1, c2 FROM source"
         )
+
+    def test_listagg_default_separator(self):
+        ordered = (
+            "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+            "STRUCT(x AS sort_key, x AS value)))).value, ARRAY()), '')"
+        )
+        for name in ("LISTAGG", "STRING_AGG"):
+            self.validate_all(
+                f"{name}(x) WITHIN GROUP (ORDER BY x)",
+                write={"spark, version=3.5": ordered, "databricks, version=16.3": ordered},
+            )
 
     def test_databricks(self):
         self.validate_identity("CREATE TABLE foo (my_arr ARRAY<STRING COLLATE UTF8_BINARY>)")
