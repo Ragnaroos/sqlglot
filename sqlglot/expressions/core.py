@@ -1986,6 +1986,7 @@ class Bracket(Expression, Condition):
         "safe": False,
         "returns_list_for_maps": False,
         "json_access": False,
+        "negative_index": False,  # Whether negative indexes count from the end.
     }
 
     @property

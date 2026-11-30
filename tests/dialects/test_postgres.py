@@ -11,6 +11,27 @@ class TestPostgres(Validator):
     maxDiff = None
     dialect = "postgres"
 
+    def test_array_subscript_contract(self):
+        for source in (
+            "SELECT (ARRAY[1, 2, 3])[1]",
+            "SELECT (ARRAY[1, 2, 3])[i] FROM t",
+            "SELECT CAST(a AS INT[])[-1] FROM t",
+            "SELECT (ARRAY[[1, 2], [3, 4]])[1][2]",
+        ):
+            with self.subTest(source=source):
+                tree = parse_one(source, read="postgres")
+                for bracket in tree.find_all(exp.Bracket):
+                    self.assertIs(bracket.args.get("negative_index"), False)
+                self.assertEqual(exp.Expr.load(tree.dump()), tree)
+                self.validate_identity(tree.sql("postgres"))
+        for source in (
+            "SELECT CAST(j AS JSONB)[1] FROM t",
+            "SELECT a['key'] FROM t",
+            "SELECT (ARRAY[1, 2, 3])[1:2]",
+        ):
+            tree = parse_one(source, read="postgres")
+            self.assertNotIn("negative_index", tree.find(exp.Bracket).args)
+
     def test_array_element_type_contract(self):
         with self.assertRaises(ParseError):
             parse_one(
