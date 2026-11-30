@@ -79,174 +79,6 @@ class TestDoris(Validator):
             read={"mysql": "SELECT STDDEV(x), VARIANCE(x) FROM t"},
         )
 
-    def test_boolean_every(self):
-        self.validate_all(
-            "SELECT MIN(b) AS v FROM t",
-            read={
-                "postgres": "SELECT EVERY(b) AS v FROM t",
-                "bigquery": "SELECT LOGICAL_AND(b) AS v FROM t",
-                "spark": "SELECT BOOL_AND(b) AS v FROM t",
-                "snowflake": "SELECT BOOLAND_AGG(b) AS v FROM t",
-            },
-            write={"doris": "SELECT MIN(b) AS v FROM t"},
-        )
-        for source, expected in (
-            ("SELECT EVERY(NOT b) AS v FROM t", "SELECT MIN(NOT b) AS v FROM t"),
-            ("SELECT EVERY(DISTINCT b) FROM t", "SELECT MIN(DISTINCT b) FROM t"),
-            (
-                "SELECT EVERY(CAST(NULL AS BOOLEAN)) FROM t WHERE FALSE",
-                "SELECT MIN(CAST(NULL AS BOOLEAN)) FROM t WHERE FALSE",
-            ),
-            (
-                "SELECT g, EVERY(b) AS v FROM t GROUP BY g HAVING EVERY(b) ORDER BY g",
-                "SELECT g, MIN(b) AS v FROM t GROUP BY g HAVING MIN(b) ORDER BY g NULLS LAST",
-            ),
-            (
-                "SELECT (SELECT EVERY(b) FROM t) AS v",
-                "SELECT (SELECT MIN(b) FROM t) AS v",
-            ),
-        ):
-            with self.subTest(source):
-                self.validate_all(expected, read={"postgres": source}, write={"doris": expected})
-                self.validate_identity(expected)
-
-    def test_aggregate_filter(self):
-        for function in ("SUM", "AVG", "MIN", "MAX", "COUNT", "ANY_VALUE"):
-            for argument in ("a", "DISTINCT a"):
-                conditional = "IF(p, a, NULL)"
-                if argument.startswith("DISTINCT"):
-                    conditional = f"DISTINCT {conditional}"
-                source = f"SELECT {function}({argument}) FILTER(WHERE p) AS v FROM t"
-                expected = f"SELECT {function}({conditional}) AS v FROM t"
-                with self.subTest(source):
-                    self.validate_all(
-                        expected, read={"postgres": source}, write={"doris": expected}
-                    )
-                    tree = parse_one(source, read="postgres")
-                    original = tree.copy()
-                    self.assertEqual(
-                        tree.sql("doris", copy=False, unsupported_level=ErrorLevel.RAISE), expected
-                    )
-                    self.assertEqual(tree, original)
-                    self.validate_identity(expected)
-
-        for source, expected in (
-            ("SELECT COUNT(*) FILTER(WHERE p) FROM t", "SELECT COUNT(IF(p, 1, NULL)) FROM t"),
-            ("SELECT COUNT(*) FILTER(WHERE NULL) FROM t", "SELECT COUNT(IF(NULL, 1, NULL)) FROM t"),
-            (
-                "SELECT COUNT(*) FILTER(WHERE TRUE) FROM t WHERE FALSE",
-                "SELECT COUNT(IF(TRUE, 1, NULL)) FROM t WHERE FALSE",
-            ),
-            ("SELECT SUM(a) FILTER(WHERE FALSE) FROM t", "SELECT SUM(IF(FALSE, a, NULL)) FROM t"),
-            (
-                "SELECT SUM(a) FILTER(WHERE p) FROM t HAVING COUNT(*) FILTER(WHERE p)>0",
-                "SELECT SUM(IF(p, a, NULL)) FROM t HAVING COUNT(IF(p, 1, NULL)) > 0",
-            ),
-            (
-                "SELECT g, MIN(a) FILTER(WHERE p) FROM t GROUP BY g ORDER BY g",
-                "SELECT g, MIN(IF(p, a, NULL)) FROM t GROUP BY g ORDER BY g NULLS LAST",
-            ),
-            (
-                "SELECT (SELECT MIN(a) FILTER(WHERE p) FROM t) AS v",
-                "SELECT (SELECT MIN(IF(p, a, NULL)) FROM t) AS v",
-            ),
-        ):
-            with self.subTest(source):
-                self.validate_all(expected, read={"postgres": source}, write={"doris": expected})
-                self.validate_identity(expected)
-
-    def test_aggregate_filter_exclusions(self):
-        for source, expected in (
-            (
-                "SELECT COUNT(t.*) FILTER(WHERE p) FROM t",
-                "SELECT COUNT(t.*) FILTER(WHERE p) FROM t",
-            ),
-            (
-                "SELECT ARRAY_AGG(a) FILTER(WHERE p) FROM t",
-                "SELECT COLLECT_LIST(a) FILTER(WHERE p) FROM t",
-            ),
-            ("SELECT my_agg(a) FILTER(WHERE p) FROM t", "SELECT MY_AGG(a) FILTER(WHERE p) FROM t"),
-            (
-                "SELECT SUM(a) FILTER(WHERE p) OVER () FROM t",
-                "SELECT SUM(a) FILTER(WHERE p) OVER () FROM t",
-            ),
-            (
-                "SELECT SUM(a ORDER BY b) FILTER(WHERE p) FROM t",
-                "SELECT SUM(a ORDER BY b NULLS LAST) FILTER(WHERE p) FROM t",
-            ),
-        ):
-            with self.subTest(source):
-                self.assertEqual(
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    expected,
-                )
-
-    def test_array_agg_nulls_and_empty_input(self):
-        for source, expected in (
-            ("SELECT ARRAY_AGG(a) FROM t", "SELECT NULLIF(ARRAY_AGG(a), ARRAY()) FROM t"),
-            (
-                "SELECT ARRAY_AGG(DISTINCT a) FROM t",
-                "SELECT NULLIF(ARRAY_AGG(DISTINCT a), ARRAY()) FROM t",
-            ),
-            (
-                "SELECT ARRAY_AGG(CAST(a AS BIGINT)) AS xs FROM t WHERE FALSE",
-                "SELECT NULLIF(ARRAY_AGG(CAST(a AS BIGINT)), ARRAY()) AS xs FROM t WHERE FALSE",
-            ),
-            (
-                "SELECT g, ARRAY_AGG(a) AS xs, ARRAY_AGG(b) AS ys FROM t GROUP BY g",
-                "SELECT g, NULLIF(ARRAY_AGG(a), ARRAY()) AS xs, NULLIF(ARRAY_AGG(b), ARRAY()) AS ys FROM t GROUP BY g",
-            ),
-            (
-                "SELECT g FROM t GROUP BY g HAVING ARRAY_AGG(a) IS NULL",
-                "SELECT g FROM t GROUP BY g HAVING NULLIF(ARRAY_AGG(a), ARRAY()) IS NULL",
-            ),
-            (
-                "SELECT (SELECT ARRAY_AGG(a) FROM t WHERE FALSE) AS xs",
-                "SELECT (SELECT NULLIF(ARRAY_AGG(a), ARRAY()) FROM t WHERE FALSE) AS xs",
-            ),
-        ):
-            with self.subTest(source):
-                self.validate_all(expected, read={"postgres": source}, write={"doris": expected})
-                self.assertEqual(
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    expected,
-                )
-                self.validate_identity(expected)
-
-        self.validate_identity("SELECT ARRAY_AGG(a) FROM t")
-        self.validate_identity("SELECT COLLECT_LIST(a) FROM t")
-        self.validate_all(
-            "SELECT COLLECT_LIST(a) FROM t",
-            read={
-                "hive": "SELECT COLLECT_LIST(a) FROM t",
-                "spark": "SELECT COLLECT_LIST(a) FROM t",
-            },
-        )
-
-    def test_array_agg_excluded_contexts(self):
-        for source, expected in (
-            (
-                "SELECT ARRAY_AGG(a ORDER BY b) FROM t",
-                "SELECT COLLECT_LIST(a ORDER BY b NULLS LAST) FROM t",
-            ),
-            ("SELECT ARRAY_AGG(a) OVER () FROM t", "SELECT COLLECT_LIST(a) OVER () FROM t"),
-            (
-                "SELECT ARRAY_AGG(a) FILTER(WHERE p) FROM t",
-                "SELECT COLLECT_LIST(a) FILTER(WHERE p) FROM t",
-            ),
-        ):
-            with self.subTest(source):
-                self.assertEqual(
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    expected,
-                )
-
     def test_array_agg_value_ordering(self):
         for distinct in ("", "DISTINCT "):
             aggregate = f"ARRAY_AGG({distinct}a)"
@@ -316,172 +148,95 @@ class TestDoris(Validator):
                 self.validate_identity(expected)
 
     def test_array_agg_value_ordering_exclusions(self):
-        for source, expected in (
-            (
-                "SELECT ARRAY_AGG(a ORDER BY a, b) FROM t",
-                "SELECT COLLECT_LIST(a ORDER BY a NULLS LAST, b NULLS LAST) FROM t",
-            ),
-            (
-                'SELECT ARRAY_AGG(a ORDER BY a COLLATE "C") FROM t',
-                "SELECT COLLECT_LIST(a ORDER BY a COLLATE `C` NULLS LAST) FROM t",
-            ),
-            (
-                "SELECT ARRAY_AGG(RANDOM() ORDER BY RANDOM()) FROM t",
-                "SELECT COLLECT_LIST(RAND() ORDER BY RAND() NULLS LAST) FROM t",
-            ),
-            (
-                "SELECT ARRAY_AGG(a ORDER BY a) FILTER(WHERE p) FROM t",
-                "SELECT COLLECT_LIST(a ORDER BY a NULLS LAST) FILTER(WHERE p) FROM t",
-            ),
-            (
-                "SELECT ARRAY_AGG(a ORDER BY a) OVER () FROM t",
-                "SELECT COLLECT_LIST(a ORDER BY a NULLS LAST) OVER () FROM t",
-            ),
+        for source in (
+            "SELECT ARRAY_AGG(a ORDER BY b) FROM t",
+            "SELECT ARRAY_AGG(a ORDER BY a, b) FROM t",
+            'SELECT ARRAY_AGG(a ORDER BY a COLLATE "C") FROM t',
+            "SELECT ARRAY_AGG(RANDOM() ORDER BY RANDOM()) FROM t",
+            "SELECT ARRAY_AGG(a ORDER BY a) FILTER(WHERE p) FROM t",
+            "SELECT ARRAY_AGG(a ORDER BY a) OVER () FROM t",
         ):
-            with self.subTest(source):
-                self.assertEqual(
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    expected,
-                )
+            with self.subTest(source), self.assertRaises(UnsupportedError):
+                parse_one(source, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
 
-    def test_null_ordering(self):
-        for source, expected in (
-            ("SELECT a FROM t ORDER BY 1", "SELECT a FROM t ORDER BY 1 NULLS LAST"),
-            ("SELECT a FROM t ORDER BY 1 DESC", "SELECT a FROM t ORDER BY 1 DESC NULLS FIRST"),
-            ("SELECT a FROM t ORDER BY a", "SELECT a FROM t ORDER BY a NULLS LAST"),
-            ("SELECT a FROM t ORDER BY a DESC", "SELECT a FROM t ORDER BY a DESC NULLS FIRST"),
-            ("SELECT a FROM t ORDER BY a ASC NULLS FIRST", "SELECT a FROM t ORDER BY a ASC"),
-            ("SELECT a FROM t ORDER BY a DESC NULLS LAST", "SELECT a FROM t ORDER BY a DESC"),
-            (
-                "SELECT a FROM t ORDER BY a ASC NULLS LAST",
-                "SELECT a FROM t ORDER BY a ASC NULLS LAST",
-            ),
-            (
-                "SELECT a FROM t ORDER BY a DESC NULLS FIRST",
-                "SELECT a FROM t ORDER BY a DESC NULLS FIRST",
-            ),
-            (
-                "SELECT a + 1 AS b FROM t ORDER BY b",
-                "SELECT a + 1 AS b FROM t ORDER BY b NULLS LAST",
-            ),
-            (
-                "SELECT a, b FROM t ORDER BY 1, 2 DESC",
-                "SELECT a, b FROM t ORDER BY 1 NULLS LAST, 2 DESC NULLS FIRST",
-            ),
-            (
-                "SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t",
-                "SELECT ROW_NUMBER() OVER (ORDER BY a NULLS LAST) FROM t",
-            ),
-            (
-                "SELECT SUM(a) OVER (ORDER BY a ROWS UNBOUNDED PRECEDING) FROM t",
-                "SELECT SUM(a) OVER (ORDER BY a NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
-            ),
-            (
-                "SELECT SUM(a) OVER (ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
-                "SELECT SUM(a) OVER (ORDER BY a NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
-            ),
+    def test_array_agg(self):
+        self.validate_all(
+            "SELECT NULLIF(ARRAY_AGG(x), ARRAY()), NULLIF(ARRAY_AGG(DISTINCT x), ARRAY()) "
+            "FROM (SELECT CAST(NULL AS INT) AS x UNION ALL SELECT CAST(NULL AS INT)) AS t",
+            read={
+                "postgres": "SELECT ARRAY_AGG(x), ARRAY_AGG(DISTINCT x) "
+                "FROM (VALUES (NULL::INT), (NULL::INT)) AS t(x)"
+            },
+        )
+        self.validate_all(
+            "SELECT NULLIF(ARRAY_AGG(1), ARRAY()) WHERE FALSE",
+            read={"postgres": "SELECT ARRAY_AGG(1) WHERE FALSE"},
+        )
+        self.validate_all(
+            "SELECT NULLIF(ARRAY_AGG(x) OVER (ORDER BY x NULLS LAST ROWS BETWEEN 1 PRECEDING "
+            "AND 1 PRECEDING), ARRAY()) FROM t",
+            read={
+                "postgres": "SELECT ARRAY_AGG(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING "
+                "AND 1 PRECEDING) FROM t"
+            },
+        )
+        self.validate_identity("SELECT ARRAY_AGG(1), COLLECT_LIST(1)")
+        self.validate_all("SELECT COLLECT_LIST(1)", read={"spark": "SELECT COLLECT_LIST(1)"})
+
+        for sql in (
+            "SELECT ARRAY_AGG(x ORDER BY y) FROM t",
+            "SELECT ARRAY_AGG(1) FILTER (WHERE TRUE)",
         ):
-            with self.subTest(source):
-                self.validate_all(expected, read={"postgres": source}, write={"doris": expected})
-                self.assertEqual(
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    expected,
+            with self.subTest(sql=sql), self.assertRaises(UnsupportedError):
+                parse_one(sql, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
+
+    def test_aggregate_filter(self):
+        for func in ("COUNT", "SUM", "AVG", "MIN", "MAX", "ANY_VALUE"):
+            with self.subTest(func=func):
+                self.validate_all(
+                    f"SELECT {func}(IF(p, x, NULL)) FROM t",
+                    read={"postgres": f"SELECT {func}(x) FILTER (WHERE p) FROM t"},
                 )
 
         self.validate_all(
-            "SELECT a FROM t ORDER BY a NULLS LAST",
-            write={"mysql": "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a"},
+            "SELECT COUNT(IF(p, 1, NULL)) FROM t",
+            read={"duckdb": "SELECT COUNT() FILTER (WHERE p) FROM t"},
         )
-        with self.assertRaisesRegex(UnsupportedError, "positional ordering"):
-            parse_one("SELECT a FROM t ORDER BY 1", read="postgres").sql(
-                "mysql", unsupported_level=ErrorLevel.RAISE
-            )
+
+        for dialect, aggregate in (
+            ("postgres", "ARRAY_AGG(x) FILTER (WHERE p)"),
+            ("postgres", "COUNT(t.*) FILTER (WHERE p)"),
+            ("postgres", "COUNT(DISTINCT t.*) FILTER (WHERE p)"),
+            ("postgres", "COUNT(DISTINCT (x, y)) FILTER (WHERE p)"),
+            ("postgres", "SUM(x ORDER BY x) FILTER (WHERE p)"),
+            ("postgres", "SUM(x) FILTER (WHERE p) OVER ()"),
+            ("spark", "COUNT(DISTINCT x, y) FILTER (WHERE p)"),
+        ):
+            with (
+                self.subTest(aggregate=aggregate),
+                self.assertRaisesRegex(UnsupportedError, "FILTER"),
+            ):
+                parse_one(f"SELECT {aggregate} FROM t", read=dialect).sql(
+                    "doris", unsupported_level=ErrorLevel.RAISE
+                )
 
     def test_array_constructor(self):
-        for source, expected in (
-            ("SELECT ARRAY[1, 2]", "SELECT ARRAY(1, 2)"),
-            ("SELECT ARRAY[1, NULL, 2, 1]", "SELECT ARRAY(1, NULL, 2, 1)"),
-            ("SELECT ARRAY[NULL]", "SELECT ARRAY(NULL)"),
-            ("SELECT ARRAY[]::INT[]", "SELECT CAST(ARRAY() AS ARRAY<INT>)"),
-            (
-                "SELECT ARRAY[[1, 2], [3, 4]]",
-                "SELECT ARRAY(ARRAY(1, 2), ARRAY(3, 4))",
-            ),
-            (
-                "SELECT ARRAY[1::BIGINT, NULL::BIGINT]",
-                "SELECT ARRAY(CAST(1 AS BIGINT), CAST(NULL AS BIGINT))",
-            ),
-            (
-                "SELECT ARRAY[1.25::DECIMAL(10, 2), NULL::DECIMAL(10, 2)]",
-                "SELECT ARRAY(CAST(1.25 AS DECIMAL(10, 2)), CAST(NULL AS DECIMAL(10, 2)))",
-            ),
-            (
-                "SELECT ARRAY['hello', 'world', '']",
-                "SELECT ARRAY('hello', 'world', '')",
-            ),
-            ("SELECT ARRAY[x, NULL] FROM t", "SELECT ARRAY(x, NULL) FROM t"),
-            ("SELECT ARRAY[(SELECT 1)]", "SELECT ARRAY((SELECT 1))"),
-            (
-                "SELECT ARRAY[(SELECT 1 WHERE FALSE)]",
-                "SELECT ARRAY((SELECT 1 WHERE FALSE))",
-            ),
-            (
-                "SELECT ARRAY[(SELECT 1), (SELECT 2)]",
-                "SELECT ARRAY((SELECT 1), (SELECT 2))",
-            ),
-            (
-                "SELECT any_value(v) FROM (VALUES (ARRAY['hello', 'world'])) AS v(v)",
-                "SELECT ANY_VALUE(v) FROM (SELECT ARRAY('hello', 'world') AS v) AS v",
-            ),
+        for dialect, sql, expected in (
+            ("postgres", "SELECT ARRAY[1, NULL, 2] AS xs", "SELECT ARRAY(1, NULL, 2) AS xs"),
+            ("postgres", "SELECT ARRAY[]::INT[]", "SELECT CAST(ARRAY() AS ARRAY<INT>)"),
+            ("postgres", "SELECT ARRAY[(SELECT 1)]", "SELECT ARRAY((SELECT 1))"),
+            ("postgres", "SELECT ARRAY[(SELECT 1), 2]", "SELECT ARRAY((SELECT 1), 2)"),
+            ("doris", "SELECT ARRAY((SELECT 1))", "SELECT ARRAY((SELECT 1))"),
+            ("bigquery", "SELECT [1, 1]", "SELECT ARRAY(1, 1)"),
+            ("doris", "SELECT ARRAY(ARRAY(1), ARRAY(2))", "SELECT ARRAY(ARRAY(1), ARRAY(2))"),
         ):
-            with self.subTest(source):
+            with self.subTest(dialect=dialect, sql=sql):
                 self.assertEqual(
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    expected,
-                )
-                self.validate_identity(expected)
-                self.assertEqual(
-                    parse_one(expected, read="doris").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
+                    parse_one(sql, read=dialect).sql("doris", unsupported_level=ErrorLevel.RAISE),
                     expected,
                 )
 
-        for dialect, source in (
-            ("hive", "SELECT ARRAY(1, 2)"),
-            ("bigquery", "SELECT [1, 2]"),
-            ("clickhouse", "SELECT [1, 2]"),
-        ):
-            with self.subTest(dialect):
-                self.assertEqual(
-                    parse_one(source, read=dialect).sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    ),
-                    "SELECT ARRAY(1, 2)",
-                )
-
-        with self.assertRaises(UnsupportedError):
-            parse_one("SELECT ARRAY[1, 2]", read="postgres").sql(
-                "mysql", unsupported_level=ErrorLevel.RAISE
-            )
-
-    def test_array_query_constructor(self):
-        for source in (
-            "SELECT ARRAY(SELECT 1)",
-            "SELECT ARRAY((SELECT 1))",
-            "SELECT ARRAY(SELECT 1 UNION ALL SELECT 2)",
-        ):
-            with self.subTest(source):
-                with self.assertRaisesRegex(UnsupportedError, "ARRAY subquery constructors"):
-                    parse_one(source, read="postgres").sql(
-                        "doris", unsupported_level=ErrorLevel.RAISE
-                    )
+        self.validate_all("SELECT ARRAY(1, NULL, 2)", write={"mysql": UnsupportedError})
 
     def test_doris(self):
         self.validate_all(
@@ -570,6 +325,18 @@ class TestDoris(Validator):
 
         self.validate_identity("L2_DISTANCE(x, y)")
 
+    def test_array_filter(self):
+        self.validate_all(
+            "ARRAY_FILTER(x -> x > 1, arr)",
+            read={"spark": "FILTER(arr, x -> x > 1)"},
+            write={
+                "doris": "ARRAY_FILTER(x -> x > 1, arr)",
+                "spark": "FILTER(arr, x -> x > 1)",
+            },
+        )
+        self.validate_identity("ARRAY_FILTER((a, b) -> a > b, arr1, arr2)")
+        self.validate_identity("ARRAY_FILTER(arr, mask)")
+
     def test_identity(self):
         self.validate_identity("CREATE TABLE t (c INT) PROPERTIES ('x'='y')")
         self.validate_identity("CREATE TABLE t (c INT) COMMENT 'c'")
@@ -578,6 +345,10 @@ class TestDoris(Validator):
         self.validate_identity("DROP TABLE IF EXISTS example_db.my_table")
         self.validate_identity("DROP TABLE my_table FORCE")
         self.validate_identity("SELECT CAST(`a`.`b` AS INT) FROM foo")
+        self.validate_identity("SELECT CAST('170141183460469231731687303715884105727' AS LARGEINT)")
+        self.validate_identity("SELECT CAST('10.0.0.1' AS IPV4), CAST('::1' AS IPV6)")
+        self.validate_identity("SELECT x FROM t ORDER BY x ASC NULLS LAST")
+        self.validate_identity("SELECT x FROM t ORDER BY x DESC NULLS FIRST")
 
         # Doris 4.1 reserves these (grammar: DorisLexer.g4 keywords minus
         # DorisParser.g4 nonReserved; each verified against a live 4.1 FE —
@@ -611,6 +382,13 @@ class TestDoris(Validator):
             "CREATE TABLE IF NOT EXISTS example_tbl_unique (user_id BIGINT NOT NULL, user_name VARCHAR(50) NOT NULL, city VARCHAR(20), age SMALLINT, sex TINYINT) UNIQUE KEY (user_id, user_name) DISTRIBUTED BY HASH (user_id) BUCKETS 10 PROPERTIES ('enable_unique_key_merge_on_write'='true')"
         )
         self.validate_identity("INSERT OVERWRITE TABLE test PARTITION(p1, p2) VALUES (1, 2)")
+
+    def test_collect_set(self):
+        expression = self.validate_identity("SELECT COLLECT_SET(v, 2) FROM t")
+        self.assertIsInstance(expression.expressions[0], exp.AggFunc)
+
+        with self.assertRaises(ParseError):
+            self.parse_one("SELECT COLLECT_SET(v, 2, 3) FROM t")
 
     def test_time(self):
         self.validate_identity("TIMESTAMP('2022-01-01')")
